@@ -74,10 +74,14 @@ if (typeof window !== "undefined" && window.location.hostname) {
   const isLocal = host === "localhost" || host === "127.0.0.1" || host === "::1";
   if (isLocal) {
     el("grafana-link").href = proto + "//" + host + ":3000/d/student-perf-mlops";
+    el("prometheus-link").href = proto + "//" + host + ":9090/graph";
     el("alerts-link").href = proto + "//" + host + ":9090/alerts";
   } else {
     el("grafana-link").href = "https://steadycandy2312.grafana.net/d/student-perf-mlops";
     el("grafana-link").hidden = false;
+    el("prometheus-link").href =
+      "https://steadycandy2312.grafana.net/explore?schemaVersion=1&panes=%7B%22prom%22%3A%7B%22datasource%22%3A%22grafanacloud-prom%22%7D%7D";
+    el("prometheus-link").hidden = false;
     el("alerts-link").href = "https://steadycandy2312.grafana.net/alerting/list";
     el("alerts-link").textContent = "Alerts";
     el("alerts-link").hidden = false;

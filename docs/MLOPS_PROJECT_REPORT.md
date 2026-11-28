@@ -1,0 +1,160 @@
+# AI-Based Digital Literacy Assistant — End-to-End Production MLOps Report
+
+**Repository:** `github.com/suhaybfr/ML-ops`  
+**Live Cloud API & Study Room:** `https://student-performance-api.redsmoke-91a14c63.uaenorth.azurecontainerapps.io/tutor/`  
+**Live OpenAPI / Swagger Docs:** `https://student-performance-api.redsmoke-91a14c63.uaenorth.azurecontainerapps.io/docs`  
+**Live Observability Dashboard:** `https://steadycandy2312.grafana.net/d/student-perf-mlops`  
+**Experiment Tracking & Registry:** `https://dagshub.com/suhaybfr/ML-ops.mlflow`
+
+---
+
+## 1. Executive Summary
+
+The **AI-Based Digital Literacy Assistant** is a production-deployed, end-to-end MLOps platform that predicts whether a student will answer a Digital Literacy assessment item correctly (`correct = 1`) or is struggling and requires pedagogical intervention (`correct = 0`, `needs_intervention = true`).
+
+Every live prediction is:
+1. **Computed from 11 leakage-free behavioral and contextual features** engineered in real time from student assessment telemetry and persisted in an online PostgreSQL Feature Store (Supabase).
+2. **Explained via Monte-Carlo Shapley attributions** (`/predict/explain`) so educators and students see *why* intervention was triggered.
+3. **Routed through a 3-tier intervention policy** to a **grounded Socratic RAG Tutor** powered by Gemini (`gemini-flash-lite-latest`) and Supabase `pgvector(384)`, which guides struggling learners with hints and citations without ever revealing direct answers.
+4. **Continuously monitored for covariate and concept drift** (Evidently / SciPy KS tests), automatically retrained out-of-band in **Shadow Challenger Mode**, gated by a **42-check model-risk quality gate** and a **9-check Socratic adversarial RAG eval gate**, versioned in **DVC**, **MLflow Model Registry**, and **Azure Blob Storage**, and observed live via **Grafana Cloud**, **Discord**, and **Gmail SMTP** alerting.
+
+---
+
+## 2. Production Cloud Architecture
+
+```mermaid
+flowchart LR
+    User["Student / Educator Browser"] -->|"HTTPS"| ACA["Azure Container Apps<br/>student-performance-api<br/>(FastAPI + RF Champion + RAG Tutor)"]
+    ACA -->|"Online Feature Store & Telemetry"| SupaDB["Supabase PostgreSQL<br/>(7 Tables)"]
+    ACA -->|"384-d Cosine Search"| PGVec["Supabase pgvector<br/>(rag_chunks)"]
+    ACA -->|"Course PDFs"| SupaStore["Supabase Storage<br/>(course-pdfs)"]
+    ACA -->|"Grounded Socratic Generation"| Gemini["Google Gemini API<br/>(gemini-flash-lite-latest)"]
+    ACA -->|"Versioned .pkl Artifacts"| Blob["Azure Blob Storage<br/>(mlopsmodels77144b/models)"]
+    ACA -->|"OTLP/HTTP JSON (20s)"| Grafana["Grafana Cloud<br/>(27 Panels + 6 Alert Rules)"]
+    ACA -->|"Drift / Gate / Promotion Alerts"| Alerts["Discord Webhook + Gmail SMTP"]
+    Grafana -->|"SLA / Drift / APIDown Alerts"| Alerts
+
+    Cron["Azure Container Apps Job<br/>student-retrain-worker (0 */6 * * *)"] -->|"Read Live Window"| SupaDB
+    Cron -->|"42-Check Gate + Log Run"| MLflow["DAGsHub MLflow<br/>(@champion / @challenger)"]
+    Cron -->|"Upload Candidate .pkl"| Blob
+    Cron -->|"Deploy Shadow Challenger"| ACA
+
+    GH["GitHub Actions CI/CD<br/>(6 Jobs)"] -->|"DVC Pull + Gates + Docker Build"| GHCR["GitHub Container Registry<br/>(ghcr.io/suhaybfr/...)"]
+    GH -->|"Automated CD Rollout"| ACA
+```
+
+### Cloud Stack Summary
+
+| Layer | Technology / Service | Purpose |
+|---|---|---|
+| **Serving Compute** | Azure Container Apps (`student-performance-api`, `uaenorth`) | Autoscaling HTTPS FastAPI inference & RAG service (`minReplicas: 0` scale-to-zero, `maxReplicas: 2`) |
+| **Scheduled Retraining** | Azure Container Apps Job (`student-retrain-worker`, `mlops-jobs-env`) | Out-of-band retraining every 6 hours (`0 */6 * * *`) in Shadow Challenger Mode |
+| **Operational DB & Feature Store** | Supabase PostgreSQL (`ap-southeast-2`) | 7 tables: `students`, `assessment_items`, `interaction_events`, `drift_snapshots`, `retrain_runs`, `rag_documents`, `rag_chunks` |
+| **Vector Database & PDF Store** | Supabase `pgvector(384)` + Supabase Storage (`course-pdfs`) | Persistent 384-dimensional cosine-similarity RAG retrieval and course handout PDF storage |
+| **Model Artifact Store** | Azure Blob Storage (`mlopsmodels77144b/models`) | Durable versioned `.pkl` champion & challenger storage (immutable `baseline_model.pkl`) |
+| **Experiment Tracking & Registry** | DAGsHub MLflow + DVC | Full run lineage (`ModelSignature`, `input_example`, `.pkl` + `model/` bundle), `@champion` / `@challenger` aliases, DVC dataset/model versioning |
+| **LLM & RAG Framework** | `google-genai` + `llama-index-llms-google-genai` (`gemini-flash-lite-latest`) | Slim Python 3.11 Socratic tutor with zero deprecated SDKs and zero PyTorch/CUDA bloat |
+| **Observability & Alerting** | Grafana Cloud (`steadycandy2312.grafana.net`) + Discord Webhook + Gmail SMTP | 27-panel MLOps dashboard, 6 Grafana Cloud alert rules, live OTLP push every 20s, and dual Discord/Email paging |
+| **CI/CD Automation** | GitHub Actions (`.github/workflows/ci.yml`) + GHCR | 6-job pipeline: lint, offline & DVC quality gates, adversarial tutor eval, Docker smoke test, GHCR publish, and automated Azure CD |
+
+---
+
+## 3. Core MLOps Phases (Phases 1–3)
+
+### Phase 1 — Leakage-Free Data Engineering & Baseline Model
+- Engineered **11 canonical, leakage-free features** (`src/features.py`) from the ASSISTments Skill Builder pipeline:
+  `log_opportunity`, `attempt_count`, `hint_count`, `bottom_hint`, `hint_ratio`, `user_prev_acc`, `problem_difficulty`, `skill_difficulty`, `is_skill_unmapped`, `log_response_time`, `is_rapid_guess`.
+- Reproducible data and training pipeline managed via **DVC** (`dvc.yaml`, `params.yaml`) with remote artifact storage on DAGsHub.
+- Trained and preserved the **Random Forest Champion** (`models/baseline_model.pkl`, `random_forest_baseline_v2`) with full MLflow logging (`src/utils.py`: parameters, metrics, tags, `ModelSignature`, `input_example`, and both `.pkl` and `model/` artifacts).
+
+#### Champion Offline Benchmark Performance
+| Metric | Champion Value (`random_forest_baseline_v2`) |
+|---|---|
+| **Accuracy** | `94.68%` |
+| **F1-Score** | `96.21%` |
+| **ROC-AUC** | `97.73%` |
+| **Matthews Correlation Coefficient (MCC)** | `0.8785` |
+| **Brier Calibration Score** *(lower is better)* | `0.0434` |
+| **Class-0 Struggling Student Recall** | `84.23%` |
+| **Quality Gate Status** | **42 / 42 Checks Passed** |
+
+### Phase 2 — Automated Model-Risk Gate, Registry & Containerized Serving
+- **42-Check Model Quality Gate (`src/validate_model.py`):** Enforces minimum thresholds across overall classification metrics, struggling-student (Class-0) recall, calibration (Brier score), subgroup/slice performance (`mapped_skills`, `unmapped_skills`, rapid-guess cohorts), and inference latency SLAs.
+- **MLflow Model Registry (`src/register_model.py`):** Idempotent model registration into `student_performance_predictor` on DAGsHub with guarded `@champion` / `@challenger` alias promotion.
+- **FastAPI Serving Layer (`app/main.py`):** Exposes `/health`, `/model/info`, `/predict`, `/predict/batch`, `/predict/explain` (Monte-Carlo Shapley attributions), `/metrics`, `/model/reload`, and interactive tutor/assessment endpoints inside a slim Python 3.11 Docker image (`Dockerfile`).
+
+### Phase 3 — Drift Monitoring, Automated Retraining & Observability
+- **Covariate & Concept Drift (`src/monitoring.py`):** Dual-engine monitoring (Evidently `DataDriftPreset` + SciPy two-sample KS fallback) across all 11 engineered features plus live F1 and Class-0 recall drop detection. Hardened against unlabeled (`NaN`) target rows and duplicate snapshot writes.
+- **Drift-Gated Retraining (`src/retrain.py`):** Trains a candidate Random Forest on combined reference + adapted live telemetry, validates against the 42-check gate, adapts `active_reference.csv` without replacement (preventing statistical power inflation on small cohorts), logs to MLflow, and supports zero-downtime hot-reload or Shadow Challenger deployment.
+- **Prometheus & Grafana Stack (`monitoring/`):** 27-panel 5-row dashboard (`mlops_dashboard.json`) covering Pipeline Health, Champion Quality, Live Serving Telemetry, Data/Model Drift & Alerts, and Retraining & RAG Tutor Observability, backed by 9 PromQL alert rules (`alert_rules.yml`).
+
+---
+
+## 4. Production Cloud Upgrade (Milestones 1–5)
+
+### Milestone 1 — Cloud Persistence, Online Feature Store & `pgvector` RAG
+- Authored idempotent Postgres schema (`sql/001_init_supabase.sql`) creating the `vector` extension and 7 operational tables in Supabase.
+- Built dual-mode storage abstraction (`src/storage.py`: `PostgresStorageBackend` with PgBouncer-safe `prepare_threshold=None` + `LocalStorageBackend` CSV fallback for offline CI) and `SupabaseObjectStorage` for course PDFs.
+- Built `PgVectorTutorStore` (`app/pgvector_store.py`) performing 384-dimensional cosine-similarity retrieval (`<=>`) with strict HTTP 500 error propagation on internal failures.
+
+### Milestone 2 — Real Interactive Student Assessment Loop
+- Authored 18 calibrated Digital Literacy assessment items across 5 skills (`src/assessment.py`: Phishing & Cyber Hygiene, Source Credibility, Digital Privacy, Search Strategies, Software Navigation) seeded into Supabase `assessment_items` without leaking `correct_answer` to clients.
+- Built automated live 11-feature computation (`compute_11_engineered_features`) from real student clicks, response timing, hint usage, and online Feature Store accuracy/opportunity history.
+- Implemented a **3-tier intervention policy** (`mastery` >= 0.50, `light_support` 0.25–0.50, `tutor_intervention` < 0.25 or bottom-out hint or >= 2 wrong attempts) and a crisp monochrome Study Room UI (`app/static/tutor/{index.html,study.css,study.js}`) with Start/Pause/End Quiz lifecycle, manual question advancement, and unified XAI verdict cards.
+
+### Milestone 3 — API Security, Out-of-Band Worker & Shadow Challenger Mode
+- **Security (`src/security.py`):** `ADMIN_API_KEY` protection (`X-API-Key` or `Authorization: Bearer`) on all privileged endpoints (`/metrics`, `/model/reload`, `/model/retrain*`, `/model/shadow/*`, `/telemetry/reset`, `/telemetry/simulate`, `/alerts/test`) plus sliding-window rate limiting (`429` + `Retry-After`) on `/tutor/ask` and `/tutor/documents`.
+- **Out-of-Band Retraining (`src/worker_retrain.py`) & Artifact Store (`src/artifact_store.py`):** Decouples model retraining from the FastAPI inference thread via async background jobs and a standalone scheduled Azure Container Apps Job, uploading versioned `.pkl` artifacts to Azure Blob Storage.
+- **Shadow Challenger Mode & Blue-Green Promotion:** Scores live requests silently in parallel against the `@challenger` model, tracks `shadow_disagreement_rate`, `challenger_live_f1`, and `champion_live_f1` in Prometheus, and supports one-click Blue-Green promotion syncing `@champion` in MLflow.
+
+### Milestone 4 — RAG Observability, Relevance Floor & Adversarial Eval Gate
+- Added RAG telemetry metrics (`tutor_tokens_total{token_type}`, `tutor_retrieval_top_similarity`, `tutor_chunks_filtered_total`) and minimum similarity filtering (`TUTOR_MIN_SIMILARITY=0.20`) to prevent hallucinated context grounding.
+- Built the **9-check Socratic Tutor Adversarial & Citation Eval Gate (`src/evaluate_tutor.py`)**, covering jailbreaks (direct-answer requests, authority spoofing, prompt injection), password safety, off-topic redirection, citation faithfulness, relevance floor enforcement, hard HTTP 500 contract, and P95 latency SLA.
+  - **Live Gemini Verification:** **9 / 9 Passed** (`p95 = 2530.28 ms`).
+- Implemented **Full Demo Reset** (`include_demo_artifacts=true`), cleanly wiping Supabase demo rows, uploaded PDFs, Shadow Challenger state, local retrained artifacts, non-baseline Azure Blob `.pkl` files, and MLflow demo versions while preserving the immutable baseline champion.
+
+### Milestone 5 — Production Cloud Cutover, Automated CD & Dual Alerting
+- **Azure Deployment Script (`infra/deploy_azure.sh`):** Idempotent Bash deployment provisioning `mlops-aca-env`, `mlops-jobs-env` (`WorkloadProfiles`), `student-performance-api`, and `student-retrain-worker` with `--no-wait` polling and scale-to-zero (`minReplicas: 0`) for \$0/hr idle cost.
+- **6-Job GitHub Actions CI/CD Pipeline (`.github/workflows/ci.yml`):**
+  1. `Lint & Unit PyTest` (`flake8`, offline Model-Risk gate, offline Socratic Tutor Eval gate, self-contained unit tests)
+  2. `DVC Pull, Model Gate & Registry Check` (DVC pull, 42-check gate, full 81+ PyTest suite against real artifacts, DAGsHub MLflow verification)
+  3. `Docker Build & Smoke Test` (slim container build + 11-feature RF & offline tutor smoke tests)
+  4. `Push Image to Container Registry` (GHCR `:latest` + immutable `:sha-<short>` tags)
+  5. `Post PR Metrics Summary` (automated PR quality table)
+  6. `Deploy to Azure Container Apps` (automated CD rollout via `AZURE_CREDENTIALS` Service Principal + live `/health` check)
+- **Zero-Dependency Grafana Cloud OTLP Pusher (`src/grafana_push.py`):** Background daemon pushing all 54 Prometheus metrics every 20 seconds via OTLP/HTTP JSON (`HTTP 200`) to `steadycandy2312.grafana.net` *only while Azure is awake* (zero extra server, zero idle wake-ups).
+- **Dual Alerting (`src/alerts.py` + Grafana Cloud Alerting):**
+  - App-level Discord Embed + formatted HTML Gmail SMTP alerts on drift detection, quality-gate failure, and model promotion.
+  - 6 Grafana Cloud Alert Rules (`APIDown`, `HighDataDriftDetected`, `ModelPerformanceDegraded`, `QualityGateFailed`, `SlowPredictions`, `TutorEndpointErrors`) routed to the combined `MLOps Alerts` Contact Point (Discord + Gmail) with `noDataState: OK`.
+
+---
+
+## 5. Verification & Quality Summary
+
+| Verification Suite | Scope | Result |
+|---|---|---|
+| **Code Quality (`flake8`)** | `app/`, `src/`, `scripts/`, `tests/` | **0 errors** |
+| **Offline Unit & Integration Suite (`pytest`)** | 83+ tests (100% offline-safe, no live keys required) | **100% Passing** |
+| **Model Quality Gate (`src/validate_model.py`)** | Metrics, calibration, slice fairness, latency | **42 / 42 Passed** |
+| **Socratic Tutor Eval Gate (`src/evaluate_tutor.py`)** | Offline CI gate + Live Gemini adversarial run | **9 / 9 Passed** (`p95: 2.53s`) |
+| **GitHub Actions CI/CD** | All 6 jobs including automated Azure CD | **Green (`success`)** |
+| **Live Cloud Smoke Checks** | Azure HTTPS `/health`, `/tutor/`, `/assessment/items`, `401` on `/metrics`, Discord `204`, Gmail `sent: True`, Grafana Cloud OTLP `200` (54 metrics), Live Grafana Alert Email | **All Verified Live** |
+
+---
+
+## 6. Operational Runbook (Quick Reference)
+
+- **Wake / Sleep Azure API:** Configured with `minReplicas: 0` (auto-sleeps after ~5 min idle at \$0/hr). To hard-stop or start manually, use Azure Portal → `mlops-platform-rg` → `student-performance-api` → **Stop / Start** (or `az containerapp stop/start`).
+- **Pre-Demo Warmup (zero cold start):**
+  ```bash
+  az containerapp update --name student-performance-api --resource-group mlops-platform-rg --min-replicas 1
+  ```
+- **Restore Scale-to-Zero After Demo:**
+  ```bash
+  az containerapp update --name student-performance-api --resource-group mlops-platform-rg --min-replicas 0
+  ```
+- **Run Full Offline Verification Locally:**
+  ```bash
+  .venv/bin/flake8 app src scripts tests && \
+  GOOGLE_API_KEY="" MLFLOW_OFFLINE="1" DATABASE_URL="" ADMIN_API_KEY="" AZURE_STORAGE_CONNECTION_STRING="" .venv/bin/pytest tests/ -q
+  ```
