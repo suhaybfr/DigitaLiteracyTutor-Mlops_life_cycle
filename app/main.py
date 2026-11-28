@@ -816,6 +816,11 @@ except RuntimeError as exc:
     print(f"[WARN] {exc}", file=sys.stderr)
 _sync_offline_champion_metrics()
 
+if _PROMETHEUS_AVAILABLE:
+    from src.grafana_push import start_grafana_metrics_pusher
+
+    start_grafana_metrics_pusher(REGISTRY, pre_sync=_sync_drift_and_retrain_metrics)
+
 
 # ---------------------------------------------------------------------------
 # Canonical 11-Feature Pydantic Schemas

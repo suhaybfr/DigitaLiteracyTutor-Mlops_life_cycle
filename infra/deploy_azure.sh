@@ -112,6 +112,8 @@ ENV_VARS=(
   "SMTP_PORT=${SMTP_PORT:-465}"
   "SMTP_USER=${SMTP_USER:-}"
   "ALERT_EMAIL_TO=${ALERT_EMAIL_TO:-}"
+  "GRAFANA_OTLP_ENDPOINT=${GRAFANA_OTLP_ENDPOINT:-}"
+  "GRAFANA_OTLP_USER=${GRAFANA_OTLP_USER:-}"
 )
 
 add_secret_env() {
@@ -132,6 +134,7 @@ add_secret_env "azure-storage-conn" "AZURE_STORAGE_CONNECTION_STRING" "${AZURE_S
 add_secret_env "mlflow-password" "MLFLOW_TRACKING_PASSWORD" "${MLFLOW_TRACKING_PASSWORD:-}"
 add_secret_env "alert-webhook-url" "ALERT_WEBHOOK_URL" "${ALERT_WEBHOOK_URL:-${DISCORD_WEBHOOK_URL:-}}"
 add_secret_env "smtp-password" "SMTP_PASSWORD" "${SMTP_PASSWORD:-}"
+add_secret_env "grafana-otlp-token" "GRAFANA_OTLP_TOKEN" "${GRAFANA_OTLP_TOKEN:-}"
 
 wait_for_app() {
   local state=""

@@ -136,3 +136,40 @@ def test_ci_workflow_preserves_all_5_jobs_and_adds_azure_cd():
     assert (REPO_ROOT / "infra" / "deploy_azure.sh").exists()
     assert (REPO_ROOT / "monitoring" / "grafana-cloud" / "alloy-config.river").exists()
     assert (REPO_ROOT / "docs" / "CLOUD_DEPLOYMENT_GUIDE.md").exists()
+
+
+def test_grafana_otlp_pusher_builds_valid_payload_and_respects_offline(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from prometheus_client import CollectorRegistry, Gauge
+    from src.grafana_push import (
+        build_otlp_payload_from_registry,
+        push_prometheus_registry_to_grafana_otlp,
+    )
+
+    reg = CollectorRegistry()
+    g = Gauge("model_loaded", "Model loaded", registry=reg)
+    g.set(1.0)
+
+    monkeypatch.delenv("GRAFANA_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("GRAFANA_OTLP_USER", raising=False)
+    monkeypatch.delenv("GRAFANA_OTLP_TOKEN", raising=False)
+    assert push_prometheus_registry_to_grafana_otlp(reg)["pushed"] is False
+
+    payload = build_otlp_payload_from_registry(reg, job="student-predictor-api")
+    names = {m["name"] for m in payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]}
+    assert {"up", "model_loaded"}.issubset(names)
+
+    monkeypatch.setenv("GRAFANA_OTLP_ENDPOINT", "https://otlp.example.com/otlp/v1/metrics")
+    monkeypatch.setenv("GRAFANA_OTLP_USER", "12345")
+    monkeypatch.setenv("GRAFANA_OTLP_TOKEN", "glc_fake")
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.raise_for_status.return_value = None
+    post_mock = MagicMock(return_value=fake_resp)
+    monkeypatch.setattr("src.grafana_push.requests.post", post_mock)
+
+    res = push_prometheus_registry_to_grafana_otlp(reg)
+    assert res["pushed"] is True
+    assert res["status_code"] == 200
+    post_mock.assert_called_once()
