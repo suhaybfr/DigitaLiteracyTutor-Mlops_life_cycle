@@ -78,7 +78,9 @@ if (typeof window !== "undefined" && window.location.hostname) {
   } else {
     el("grafana-link").href = "https://steadycandy2312.grafana.net/d/student-perf-mlops";
     el("grafana-link").hidden = false;
-    el("alerts-link").hidden = true;
+    el("alerts-link").href = "https://steadycandy2312.grafana.net/alerting/list";
+    el("alerts-link").textContent = "Alerts";
+    el("alerts-link").hidden = false;
   }
   const apiDocsLink = document.querySelector('a.meta-link[href="/docs"]');
   if (apiDocsLink && API_BASE) {
