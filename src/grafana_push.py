@@ -33,7 +33,10 @@ def get_grafana_otlp_config() -> Optional[Dict[str, Any]]:
         interval = max(10, int(os.environ.get("GRAFANA_PUSH_INTERVAL_SECONDS", "20")))
     except ValueError:
         interval = 20
-    job = os.environ.get("GRAFANA_JOB_NAME", "student-predictor-api").strip() or "student-predictor-api"
+    job = (
+        os.environ.get("GRAFANA_JOB_NAME", "student-predictor-api").strip()
+        or "student-predictor-api"
+    )
     return {
         "endpoint": endpoint,
         "user": user,
@@ -70,7 +73,11 @@ def build_otlp_payload_from_registry(
     for family in registry.collect():
         for sample in family.samples:
             name = sample.name
-            if name.endswith("_created") or name.startswith("python_") or name.startswith("process_"):
+            if (
+                name.endswith("_created")
+                or name.startswith("python_")
+                or name.startswith("process_")
+            ):
                 continue
             try:
                 val = float(sample.value)
