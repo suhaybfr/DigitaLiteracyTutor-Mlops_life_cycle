@@ -199,18 +199,39 @@ flowchart LR
 - **Drift-tool benchmark** (`scripts/compare_drift_tools.py`, run `drift_tool_comparison` with charts, `verdict.md`, raw results and one child run per tool). Our engine is compared with Evidently `DataDriftPreset()` (defaults), PSI ≥ 0.2, normed Wasserstein ≥ 0.1, Jensen-Shannon ≥ 0.1 and our own tests without weighting.
   - The setup: 5 labelled scenarios × 12 seeds against 2,000 real training rows, plus a drift-severity sweep and a sample-size sweep. Ground truth for "harmful" is whether the live model loses ≥ 5 points of F1 or struggling-student recall.
 
-  | Tool | Right call | False alarms (benign) | Detection (real shift) | Harmful-drift recall | ms/check |
+  | Tool | Right call | False alarms (benign) | Detection (real shift) | Harmful-drift recall / precision | ms/check |
   |---|---|---|---|---|---|
-  | **Ours: KS/χ² + model-weighted** | **95%** | **12%** | 100% | 81% | 13 |
-  | Ours, unweighted | 80% | 50% | 100% | 100% | 12 |
-  | Evidently DataDriftPreset (defaults) | 78% | 50% | 97% | 98% | 115 |
-  | PSI ≥ 0.2 | 70% | 50% | 83% | 88% | 3 |
-  | Wasserstein (normed) ≥ 0.1 | 75% | 62% | 100% | 100% | 4 |
-  | Jensen-Shannon ≥ 0.1 | 80% | 50% | 100% | 100% | 3 |
+  | **Ours: KS/χ² + model-weighted** | **95%** | **12%** | 100% | 84% / 95% | 13 |
+  | Ours, unweighted | 80% | 50% | 100% | 100% / 92% | 13 |
+  | Ours + prediction drift in the alarm | 80% | 50% | 100% | 100% / 92% | 24 |
+  | Evidently DataDriftPreset (defaults) | 78% | 50% | 97% | 98% / 91% | 119 |
+  | PSI ≥ 0.2 | 70% | 50% | 83% | 86% / 90% | 3 |
+  | Wasserstein (normed) ≥ 0.1 | 75% | 62% | 100% | 100% / 86% | 4 |
+  | Jensen-Shannon ≥ 0.1 | 80% | 50% | 100% | 100% / 92% | 3 |
 
-  - Every unweighted tool, Evidently included, wrongly alarms on 100% of "students answering normally" runs; the weighted engine alarms on 25%.
-  - The trade-off: it catches 81% of harmful windows rather than about 100%. Performance-drift monitoring on labelled rows covers that gap.
+  - Every unweighted tool, Evidently included, wrongly alarms on "students answering normally".
+  - Putting prediction drift into the alarm raises harmful-drift recall but brings back a 50% false-alarm rate, so it is reported as a separate "watch" signal instead.
   - Run it with `uv run --no-project --python 3.11 --with evidently ... python scripts/compare_drift_tools.py`, which needs no project dependency changes.
+
+### Milestone 9 — Correct Live Labels, Fair Performance Drift, Prediction Drift & Quiz Pilot
+- **Live label bug fixed.**
+  - In the ASSISTments training data, `correct` means *solved on the first attempt without hints*: P(correct | any hint) = 0.0 and P(correct | ≥2 attempts) ≈ 0.01 in `train.csv`.
+  - The live quiz labelled every submission by whether that click was right, so hinted or second-try successes were logged as `correct=1`. Performance monitoring and retraining therefore saw labels that contradicted training.
+  - Live rows, shadow scoring and the feature store's running accuracy now use the training definition (`model_label`). The student still sees "Correct!".
+  - On the simulated pilot, the champion's ROC-AUC on quiz users went from 0.52 (wrong labels) to 0.92 (correct labels).
+- **Fair performance drift.**
+  - F1 and accuracy swing with the share of struggling students, so an all-struggling window showed "F1 0.00".
+  - The decision now uses per-class recall (struggling and on-track), each judged only with ≥ 5 labelled rows of that kind. A drop must be ≥ 5 points **and** significant (one-sided binomial test).
+  - Balanced accuracy is reported and exported to Grafana (`model_drift_balanced_accuracy_drop`).
+  - Too few labels gives "not measured yet" instead of a false verdict.
+- **Prediction drift (label-free).** The model's P(correct) distribution and intervention rate are compared with the reference on every check. They're shown as a "watch" verdict, logged to DagsHub, and exported (`prediction_drift_detected`, `predicted_intervention_rate`).
+- **Quiz-native reference.** `POST /telemetry/reference/from-window` (console: "Use this window as our reference") makes 200+ rows of real usage the drift reference and starts a fresh window, so drift means "different from our users". Reset Window restores the training reference.
+- **Simulated quiz pilot** (`scripts/simulated_quiz_pilot.py`, DagsHub experiment `student_performance_quiz_pilot`, every artifact tagged `data_source=simulated_pilot`; it demonstrates the pipeline, **not** real-user validation):
+  - 311 submissions from 12 simulated students, featurised by the live quiz code.
+  - Champion on these users: balanced accuracy 0.88 (training 0.92), struggling recall 0.76 (flagged as significant performance drift).
+  - Later users vs the ASSISTments reference: 99.6% weighted drift (alarm). The same users vs a quiz-native reference: 2.7% (quiet). Weaker later users vs the quiz-native reference: 72.5% (alarm).
+  - The pilot retrain passed 42/42 and was staged for approval. On unseen pilot students it improved F1 0.756 → 0.765, struggling recall 0.677 → 0.694 and Brier 0.180 → 0.154, and it was unchanged on the 20,000-row test set.
+  - Real quiz attempts replace the simulation as soon as they exist.
 
 ---
 
