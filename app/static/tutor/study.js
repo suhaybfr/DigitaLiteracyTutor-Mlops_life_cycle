@@ -46,6 +46,11 @@ function switchTab(tabName) {
   for (const view of document.querySelectorAll(".tab-view")) {
     view.hidden = view.id !== "tab-" + tabName;
   }
+  if (typeof onTabShown === "function") onTabShown(tabName);
+  // Deep-linkable tabs (e.g. /tutor/#drift) without adding history entries
+  if (window.location.hash !== "#" + tabName) {
+    history.replaceState(null, "", "#" + tabName);
+  }
 }
 
 for (const btn of document.querySelectorAll(".tab-btn")) {
@@ -76,7 +81,9 @@ if (typeof window !== "undefined" && window.location.hostname) {
     el("grafana-link").href = proto + "//" + host + ":3000/d/student-perf-mlops";
     el("prometheus-link").href = proto + "//" + host + ":9090/graph";
     el("alerts-link").href = proto + "//" + host + ":9090/alerts";
+    if (el("grafana-latency-link")) el("grafana-latency-link").href = proto + "//" + host + ":3000/d/student-perf-latency";
   } else {
+    if (el("grafana-latency-link")) el("grafana-latency-link").href = "https://steadycandy2312.grafana.net/d/student-perf-latency";
     el("grafana-link").href = "https://steadycandy2312.grafana.net/d/student-perf-mlops";
     el("grafana-link").hidden = false;
     el("prometheus-link").href =
@@ -385,78 +392,221 @@ function renderDriftInspector(summary, preserveBanner) {
     }
   }
 
-  if (!preserveBanner) {
-    if (isDrifted || isModelDrift) {
-      const reasons = [];
-      if (isDrifted) {
-        reasons.push(driftedCount + "/" + totalChecked + " features shifted (" + (share * 100).toFixed(0) + "% ≥ 30% KS threshold)");
-      }
-      if (isModelDrift) {
-        const accDrop = ((drift.model_drift?.accuracy_drop ?? 0) * 100).toFixed(1);
-        reasons.push("live accuracy/F1 degraded (drop " + accDrop + "%)");
-      }
-      setBanner(
-        "warn",
-        "Drift Alert Active — Retraining Recommended",
-        "Detected " + reasons.join(" and ") +
-          " across " + winRows + " active window rows. Click 'Retrain & Hot-Reload' to adapt the model and reference baseline."
-      );
-    } else if (retrain.promoted && winRows === 0) {
-      const trigPct = (Number(retrain.trigger_drift_share || 0) * 100).toFixed(0);
-      setBanner(
-        "ok",
-        "Model Promoted & Reference Adapted (" + (retrain.active_model_version || "retrained") + ")",
-        "Validated " + gatePass + "/" + gateTot + " checks (Test F1 = " +
-          Number(retrain.candidate_f1 || 0).toFixed(4) +
-          ", triggered at " + trigPct + "% drift). Active window reset to 0 new rows; re-injecting the adapted cohort will now show markedly lower drift."
-      );
-    } else if (winRows > 0) {
-      setBanner(
-        "ok",
-        "Distribution Healthy (" + winRows + " Active Window Rows)",
-        "Covariate drift share is " + (share * 100).toFixed(0) +
-          "% (" + driftedCount + "/" + totalChecked + " features, below 30% threshold) and model performance is OK."
-      );
-    }
-  }
-
-  el("drift-table-caption").textContent = winRows > 0
-    ? "Comparing " + winRows + " active window interactions against the active model's reference distribution"
-    : (retrain.promoted
-        ? "Post-retrain adapted reference baseline (" + (retrain.active_model_version || "active") + ") — 0 new rows in window"
-        : "Feature distribution comparison (Active Window vs Active Reference)");
-
-  const tbody = el("drift-tbody");
+  renderDriftVerdict(summary.drift_narrative, drift, winRows);
   const details = drift.feature_details || {};
-  const keys = Object.keys(details);
-  if (keys.length > 0) {
-    tbody.replaceChildren();
-    for (const feat of keys) {
-      const info = details[feat];
-      const tr = element("tr");
-      const desc = featureDescriptions[feat]?.label || feat;
-      const deltaNum = Number(info.delta || 0);
-      const deltaStr = (deltaNum >= 0 ? "+" : "") + deltaNum.toFixed(3);
+  renderFeatureGrid(details);
+  renderDriftTable(details);
+  el("drift-table-caption").textContent = winRows > 0
+    ? "Comparing " + winRows + " live rows with the training reference. Most-shifted features come first."
+    : (retrain.promoted
+        ? "Showing the last check. The window is empty after promoting " + (retrain.active_model_version || "the retrained model") + "."
+        : "Live window compared with the training reference. Most-shifted features come first.");
+}
 
-      const tdStatus = element("td");
-      const pill = element("span");
-      pill.className = "status-pill";
-      const d = element("span");
-      d.className = "dot " + (info.drifted ? "warn" : "ok");
-      pill.append(d, element("span", info.drifted ? "Drifted" : "OK"));
-      tdStatus.append(pill);
+function clearDriftDetails(messageText) {
+  const grid = el("feature-grid");
+  if (grid) {
+    const p = element("p", messageText);
+    p.className = "empty-cell";
+    grid.replaceChildren(p);
+  }
+  const tbody = el("drift-tbody");
+  if (tbody) {
+    const tr = element("tr");
+    const td = element("td", messageText);
+    td.colSpan = 7;
+    td.className = "empty-cell";
+    tr.append(td);
+    tbody.replaceChildren(tr);
+  }
+}
 
-      tr.append(
-        element("td", feat),
-        element("td", desc),
-        element("td", Number(info.ref_mean).toFixed(3)),
-        element("td", Number(info.cur_mean).toFixed(3)),
-        element("td", deltaStr),
-        element("td", Number(info.drift_score).toFixed(3)),
-        tdStatus
-      );
-      tbody.append(tr);
+const VERDICT_LABELS = {
+  no_data: "No check yet",
+  stable: "Stable",
+  watch: "Minor shift",
+  input_drift: "Input drift",
+  performance_drift: "Performance drift",
+};
+
+function renderDriftVerdict(narrative, drift, winRows) {
+  const card = el("drift-verdict");
+  if (!card || !narrative) return;
+  card.dataset.status = narrative.status || "no_data";
+  el("verdict-badge-text").textContent = VERDICT_LABELS[narrative.status] || narrative.status;
+  el("verdict-headline").textContent = narrative.headline || "";
+  el("verdict-summary").textContent = narrative.summary || "";
+  el("verdict-next").textContent = narrative.recommendation || "";
+  const list = el("verdict-reasons");
+  list.replaceChildren(...(narrative.reasons || []).map(r => element("li", r)));
+  list.hidden = !(narrative.reasons || []).length;
+  const meta = [];
+  if (drift && drift.timestamp) {
+    const when = new Date(drift.timestamp);
+    if (!Number.isNaN(when.getTime())) meta.push("Checked " + when.toLocaleTimeString());
+  }
+  if (drift && drift.tag) meta.push(friendlyCheckTag(drift.tag));
+  if (winRows) meta.push(winRows + " live rows");
+  el("verdict-meta").textContent = meta.join(" · ");
+}
+
+function friendlyCheckTag(tag) {
+  if (tag.startsWith("sim_")) return "after simulated " + tag.slice(4) + " batch";
+  if (tag === "manual_window_check") return "manual check";
+  if (tag === "retrain_check") return "pre-retrain check";
+  if (tag.startsWith("post_retrain")) return "post-retrain check";
+  return tag;
+}
+
+function sortedFeatureKeys(details) {
+  return Object.keys(details).sort((a, b) => {
+    const da = details[a], db = details[b];
+    if (Boolean(db.drifted) !== Boolean(da.drifted)) return db.drifted ? 1 : -1;
+    return Number(db.ks_stat ?? db.drift_score ?? 0) - Number(da.ks_stat ?? da.drift_score ?? 0);
+  });
+}
+
+function formatPValue(p) {
+  if (p === undefined || p === null) return "—";
+  return p < 0.001 ? "< 0.001" : Number(p).toFixed(3);
+}
+
+const IMPACT_COPY = {
+  toward_struggling: "↓ pushes predictions toward struggling",
+  toward_mastery: "↑ pushes predictions toward mastery",
+  neutral: "changed, direction-neutral",
+  none: "no meaningful change",
+};
+
+function renderMiniHist(hist) {
+  const wrap = element("div");
+  wrap.className = "mini-hist" + (hist.binary ? " binary" : "");
+  const ref = hist.reference || [];
+  const live = hist.live || [];
+  const peak = Math.max(0.0001, ...ref, ...live);
+  ref.forEach((r, i) => {
+    const bin = element("div");
+    bin.className = "bin";
+    const rb = element("span");
+    rb.className = "bar ref";
+    rb.style.height = Math.round((r / peak) * 100) + "%";
+    const lb = element("span");
+    lb.className = "bar live";
+    lb.style.height = Math.round(((live[i] || 0) / peak) * 100) + "%";
+    bin.title = (hist.labels?.[i] ?? "") + " · training " + Math.round(r * 100) + "% · live " + Math.round((live[i] || 0) * 100) + "%";
+    bin.append(rb, lb);
+    wrap.append(bin);
+  });
+  const axis = element("div");
+  axis.className = "hist-axis";
+  const labels = hist.labels || [];
+  if (hist.binary) {
+    axis.append(element("span", "No (0)"), element("span", "Yes (1)"));
+  } else if (labels.length) {
+    axis.append(element("span", "low"), element("span", "value →"), element("span", "high"));
+  }
+  const box = element("div");
+  box.append(wrap, axis);
+  return box;
+}
+
+function renderFeatureGrid(details) {
+  const grid = el("feature-grid");
+  if (!grid) return;
+  const keys = sortedFeatureKeys(details);
+  if (!keys.length) return;
+  grid.replaceChildren();
+  for (const feat of keys) {
+    const info = details[feat];
+    const ks = Number(info.ks_stat ?? info.drift_score ?? 0);
+    const meaningful = info.impact && info.impact !== "none";
+    const card = element("article");
+    card.className = "feat-card" + (info.drifted ? " is-drifted" : "");
+
+    const head = element("div");
+    head.className = "feat-head";
+    const nameBox = element("div");
+    const name = element("div", info.name || featureDescriptions[feat]?.label || feat);
+    name.className = "feat-name";
+    const code = element("code", feat);
+    code.className = "feat-code";
+    nameBox.append(name, code);
+    const pill = element("span");
+    pill.className = "status-pill";
+    const dot = element("span");
+    dot.className = "dot " + (info.drifted ? "warn" : (meaningful ? "" : "ok"));
+    pill.append(dot, element("span", info.drifted ? "Drifted" : (meaningful ? "Shifted" : "Stable")));
+    head.append(nameBox, pill);
+    card.append(head);
+
+    const sentence = element("p", info.explanation || featureDescriptions[feat]?.meaning || "");
+    sentence.className = "feat-sentence";
+    card.append(sentence);
+
+    if (info.ref_display !== undefined) {
+      const cmp = element("div");
+      cmp.className = "feat-compare";
+      const a = element("span", "Training ");
+      a.append(element("strong", info.ref_display));
+      const b = element("span", "Live ");
+      b.append(element("strong", info.cur_display));
+      cmp.append(a, element("span", "→"), b);
+      card.append(cmp);
     }
+
+    if (info.histogram) card.append(renderMiniHist(info.histogram));
+
+    const meter = element("div");
+    meter.className = "ks-meter";
+    meter.title = "KS statistic " + ks.toFixed(2) + " (0 = identical, 1 = no overlap). Tick = 0.10 threshold.";
+    const fill = element("div");
+    fill.className = "ks-fill";
+    fill.style.width = Math.max(2, Math.min(100, ks * 100)) + "%";
+    const tick = element("span");
+    tick.className = "ks-threshold";
+    tick.style.left = "10%";
+    meter.append(fill, tick);
+    card.append(meter);
+
+    const foot = element("div");
+    foot.className = "feat-foot";
+    foot.append(
+      element("span", "KS " + ks.toFixed(2) + (info.strength ? " (" + info.strength + ")" : "") + " · p " + formatPValue(info.p_value))
+    );
+    const impact = element("span", IMPACT_COPY[info.impact] || "");
+    if (info.impact === "toward_struggling" || info.impact === "toward_mastery") impact.className = "impact-tag";
+    foot.append(impact);
+    card.append(foot);
+    grid.append(card);
+  }
+}
+
+function renderDriftTable(details) {
+  const tbody = el("drift-tbody");
+  const keys = sortedFeatureKeys(details);
+  if (!tbody || !keys.length) return;
+  tbody.replaceChildren();
+  for (const feat of keys) {
+    const info = details[feat];
+    const deltaNum = Number(info.delta || 0);
+    const tdStatus = element("td");
+    const pill = element("span");
+    pill.className = "status-pill";
+    const d = element("span");
+    d.className = "dot " + (info.drifted ? "warn" : "ok");
+    pill.append(d, element("span", info.drifted ? "Drifted" : "OK"));
+    tdStatus.append(pill);
+    const tr = element("tr");
+    tr.append(
+      element("td", feat),
+      element("td", info.ref_display ?? Number(info.ref_mean).toFixed(3)),
+      element("td", info.cur_display ?? Number(info.cur_mean).toFixed(3)),
+      element("td", (deltaNum >= 0 ? "+" : "") + deltaNum.toFixed(3)),
+      element("td", Number(info.ks_stat ?? info.drift_score ?? 0).toFixed(3)),
+      element("td", formatPValue(info.p_value)),
+      tdStatus
+    );
+    tbody.append(tr);
   }
 }
 
@@ -762,9 +912,9 @@ for (const simBtn of document.querySelectorAll(".sim-btn")) {
     lock(true);
     const profile = simBtn.dataset.profile;
     const count = Number(simBtn.dataset.count) || 80;
-    setBanner("", "Simulating " + count + " " + profile + " interactions…", "Scoring batch and running 11-feature KS & performance drift tests against the active reference.");
+    setBanner("", "Sending " + count + " " + profile + " students…", "Scoring each attempt, then comparing all 11 features with the training data.");
     try {
-      await apiFetch("/telemetry/simulate", {
+      const res = await apiFetch("/telemetry/simulate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -776,6 +926,20 @@ for (const simBtn of document.querySelectorAll(".sim-btn")) {
         }),
       });
       await refreshTelemetrySummary(false);
+      const nDrift = Math.round(Number(res.drift_share || 0) * 11);
+      const verdict = res.model_drift_detected
+        ? "accuracy dropped (performance drift)"
+        : res.dataset_drifted
+          ? nDrift + " of 11 features drifted (input drift)"
+          : nDrift
+            ? nDrift + " of 11 features shifted, below the alarm threshold"
+            : "no drift";
+      setBanner(
+        res.dataset_drifted || res.model_drift_detected ? "warn" : "ok",
+        "Added " + res.generated_rows + " " + profile + " rows: " + verdict,
+        res.window_live_rows + " rows in the live window, " + Math.round((res.intervention_rate || 0) * 100) +
+          "% of this batch flagged for tutor help. See the verdict above and the feature cards below for why."
+      );
     } catch (error) {
       el("mlops-error").textContent = error.message;
     } finally {
@@ -787,10 +951,17 @@ for (const simBtn of document.querySelectorAll(".sim-btn")) {
 el("check-drift-btn").onclick = async () => {
   if (busy) return;
   lock(true);
-  setBanner("", "Evaluating active manual window…", "Running two-sample KS and classification accuracy/F1 drift checks on your logged interactions.");
+  setBanner("", "Checking your logged quiz attempts…", "Comparing all 11 features with the training data, plus accuracy if attempts are labelled.");
   try {
-    await apiFetch("/telemetry/check-drift", { method: "POST" });
+    const res = await apiFetch("/telemetry/check-drift", { method: "POST" });
     await refreshTelemetrySummary(false);
+    setBanner(
+      res.dataset_drifted || res.model_drift_detected ? "warn" : "ok",
+      "Checked " + res.window_rows + " attempts: " + res.drifted_features_count + " of 11 features drifted",
+      res.model_drift_detected
+        ? "Accuracy also dropped on labelled attempts. Retraining is recommended."
+        : "Accuracy is " + (res.labeled_window_rows >= 5 ? "holding on labelled attempts." : "not checked yet (needs 5 or more labelled attempts).")
+    );
   } catch (error) {
     el("mlops-error").textContent = error.message;
   } finally {
@@ -817,8 +988,8 @@ if (el("retrain-shadow-btn")) {
     const autoTriggered = lastDriftState.isDrifted || lastDriftState.isModelDrift;
     setBanner(
       "",
-      "Queued Out-of-Band Async Retrain → Shadow Challenger…",
-      "Running retraining off the request thread, uploading versioned .pkl to artifact store, and deploying in Shadow Mode (0% user traffic)."
+      "Retraining in the background…",
+      "Training a challenger off the request path. If it passes the 42-check gate it runs in Shadow mode: it scores live traffic but serves no one until you promote it."
     );
     try {
       const job = await apiFetch("/model/retrain", {
@@ -844,10 +1015,13 @@ if (el("retrain-shadow-btn")) {
       await Promise.all([refreshTelemetrySummary(true), loadModelExplainabilityOverview()]);
       setBanner(
         "ok",
-        "Shadow Challenger Active (" + (cur.result?.active_model_version || "challenger") + ")",
-        "Candidate passed 42/42 gate & uploaded to " +
-          (cur.result?.artifact_upload?.backend || "local") +
-          ". Scoring live traffic in shadow — click 'Promote Shadow → Champion' when ready."
+        cur.result?.quality_gate_passed === false
+          ? "Challenger rejected by the quality gate"
+          : "Shadow challenger ready (" + (cur.result?.active_model_version || "challenger") + ")",
+        cur.result?.quality_gate_passed === false
+          ? "It passed only " + (cur.result?.quality_gate_passed_checks ?? "?") + "/" + (cur.result?.quality_gate_total_checks ?? 42) + " checks, so the current model keeps serving."
+          : "Passed the quality gate and was saved to " + (cur.result?.artifact_upload?.backend || "local") +
+            " storage. It now scores live traffic silently. Compare it in step 3, then Promote when you're happy."
       );
     } catch (error) {
       el("mlops-error").textContent = error.message;
@@ -866,8 +1040,8 @@ if (el("promote-shadow-btn")) {
       await Promise.all([refreshTelemetrySummary(true), loadModelExplainabilityOverview()]);
       setBanner(
         "ok",
-        "Blue-Green Promoted Shadow → Champion (" + (res.reload_result?.active_version || "promoted") + ")",
-        "Swapped to 100% live traffic with zero downtime; models/baseline_model.pkl remains untouched."
+        "Challenger promoted (" + (res.reload_result?.active_version || "promoted") + ")",
+        "It now serves 100% of traffic, swapped with zero downtime. Baseline v2 is untouched: Rollback restores it instantly."
       );
     } catch (error) {
       el("mlops-error").textContent = error.message;
@@ -898,16 +1072,27 @@ el("retrain-btn").onclick = async () => {
   const autoTriggered = lastDriftState.isDrifted || lastDriftState.isModelDrift;
   setBanner(
     "",
-    "Retraining Random Forest & Evaluating 42-Check Gate…",
-    "Combining reference partition with active window telemetry, verifying all 42 quality checks, and preparing zero-downtime model reload."
+    "Retraining and running the 42-check gate…",
+    "Training on the training data plus the live window. If the candidate passes, it replaces the live model with zero downtime."
   );
   try {
-    await apiFetch("/model/retrain", {
+    const res = await apiFetch("/model/retrain", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force: !autoTriggered, hot_reload: true }),
     });
-    await Promise.all([refreshTelemetrySummary(false), loadModelExplainabilityOverview()]);
+    await Promise.all([refreshTelemetrySummary(true), loadModelExplainabilityOverview()]);
+    const gate = (res.quality_gate_passed_checks ?? "?") + "/" + (res.quality_gate_total_checks ?? 42);
+    if (res.promoted) {
+      setBanner("ok", "New model live: " + res.active_model_version,
+        "Passed " + gate + " checks (test F1 " + Number(res.candidate_f1 || 0).toFixed(3) + "). The live window was reset. Re-send a Drifted batch to confirm drift is now lower.");
+    } else if (res.status === "gate_failed") {
+      setBanner("warn", "Retrain blocked by the quality gate (" + gate + ")", "The current model keeps serving. The candidate was not good enough to replace it.");
+    } else if (res.status === "skipped_no_drift") {
+      setBanner("", "Retrain skipped: no drift to fix", "The live window matches the training data, so there is nothing to adapt to. Send a Drifted batch first.");
+    } else {
+      setBanner("", "Retrain finished: " + (res.status || "done"), "The candidate passed the gate but did not beat the current model, so it was kept as a challenger.");
+    }
   } catch (error) {
     el("mlops-error").textContent = error.message;
   } finally {
@@ -927,8 +1112,8 @@ el("rollback-btn").onclick = async () => {
     await Promise.all([refreshTelemetrySummary(true), loadModelExplainabilityOverview()]);
     setBanner(
       "ok",
-      "Rolled Back Active Model → " + res.active_version,
-      "Zero-downtime swap back to Phase 2 Champion artifact (models/baseline_model.pkl)."
+      "Rolled back to " + res.active_version,
+      "The original baseline model (models/baseline_model.pkl) is serving again, swapped with zero downtime."
     );
   } catch (error) {
     el("mlops-error").textContent = error.message;
@@ -942,12 +1127,12 @@ el("reset-demo-btn").onclick = async () => {
   lock(true);
   try {
     await apiFetch("/telemetry/reset?rollback_to_baseline=true", { method: "POST" });
-    el("drift-tbody").innerHTML = '<tr><td colspan="7" class="empty-cell">Window cleared. Inject a batch or log ≥5 manual attempts to inspect per-feature KS statistics.</td></tr>';
+    clearDriftDetails("Window cleared. Send a batch in step 1 to compare features again.");
     await Promise.all([refreshTelemetrySummary(true), loadModelExplainabilityOverview()]);
     setBanner(
       "",
-      "Ready — Active Window Reset",
-      "Cleared live telemetry and restored Phase 2 Champion (random_forest_baseline_v2)."
+      "Window reset",
+      "Cleared live rows and drift history, and restored the baseline model (random_forest_baseline_v2)."
     );
   } catch (error) {
     el("mlops-error").textContent = error.message;
@@ -971,12 +1156,12 @@ el("full-reset-btn").onclick = async () => {
     setLpSetupNote("");
     if (el("lp-skill-filter")) el("lp-skill-filter").value = "";
     select(curriculum);
-    el("drift-tbody").innerHTML = '<tr><td colspan="7" class="empty-cell">Full demo reset complete. Inject a batch or log ≥5 manual attempts to begin.</td></tr>';
+    clearDriftDetails("Full demo reset complete. Send a batch in step 1 to begin.");
     await Promise.all([refreshTelemetrySummary(true), loadModelExplainabilityOverview()]);
     setBanner(
       "",
       "Full Demo Reset Complete",
-      "Cleared live telemetry, drift/retrain history, demo students, and uploaded PDFs; restored baseline_model.pkl."
+      "Cleared live rows, drift and retrain history, demo students, uploaded PDFs and their quizzes, and retrained models. The baseline model is serving."
     );
   } catch (error) {
     el("mlops-error").textContent = error.message;
@@ -1583,7 +1768,201 @@ if (el("lp-submit-btn")) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// API latency tab (live, polls only while visible)
+// ---------------------------------------------------------------------------
+
+const ROUTE_LABELS = {
+  "POST /predict": "Prediction",
+  "POST /predict/explain": "Prediction + Shapley explanation",
+  "POST /predict/batch": "Batch prediction",
+  "GET /health": "Health check",
+  "POST /assessment/start": "Quiz: start question",
+  "POST /assessment/hint": "Quiz: reveal hint",
+  "POST /assessment/submit": "Quiz: submit answer",
+  "GET /assessment/items": "Quiz: list questions",
+  "POST /tutor/ask": "Socratic tutor answer (RAG + Gemini)",
+  "GET /tutor/documents": "Course library: list PDFs",
+  "POST /tutor/documents": "Course library: upload PDF + frame quiz",
+  "GET /telemetry/summary": "Drift console summary",
+  "POST /telemetry/simulate": "Simulate traffic + drift check",
+  "POST /telemetry/check-drift": "Drift check on quiz attempts",
+  "POST /telemetry/feedback": "Record outcome label",
+  "POST /model/retrain": "Retrain",
+  "POST /model/reload": "Model reload / rollback",
+  "GET /model/info": "Active model info",
+  "GET /features/student/{student_id}": "Student feature-store lookup",
+};
+
+const COMPONENT_LABELS = {
+  predict: "Random Forest scoring",
+  predict_explain: "Scoring + Shapley attribution",
+  predict_batch: "Batch scoring",
+  assessment_submit: "Quiz answer → 11 features → score",
+  tutor_ask: "Tutor retrieval + Gemini generation",
+  db_query: "Postgres query (pooled connection)",
+};
+
+let latencyTimer = null;
+
+function fmtMs(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  if (n >= 10000) return (n / 1000).toFixed(1) + " s";
+  if (n >= 100) return n.toFixed(0) + " ms";
+  return n.toFixed(1) + " ms";
+}
+
+function renderLatencyRows(tbodyId, entries, labels, emptyText) {
+  const tbody = el(tbodyId);
+  if (!tbody) return;
+  const keys = Object.keys(entries).sort((a, b) => (entries[b].count || 0) - (entries[a].count || 0));
+  if (!keys.length) {
+    const tr = element("tr");
+    const td = element("td", emptyText);
+    td.colSpan = 7;
+    td.className = "empty-cell";
+    tr.append(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+  tbody.replaceChildren();
+  for (const key of keys) {
+    const st = entries[key];
+    const tr = element("tr");
+    const nameTd = element("td");
+    const nameBox = element("div");
+    nameBox.className = "route-name";
+    nameBox.append(element("span", labels[key] || key), element("code", key));
+    nameTd.append(nameBox);
+    tr.append(nameTd);
+    for (const val of [st.count, fmtMs(st.p50_ms), fmtMs(st.p95_ms), fmtMs(st.p99_ms), fmtMs(st.last_ms)]) {
+      const td = element("td", String(val));
+      td.className = "num";
+      tr.append(td);
+    }
+    const target = Number(st.sla_p95_ms || 0);
+    const slaTd = element("td");
+    const cell = element("div");
+    cell.className = "sla-cell";
+    const track = element("div");
+    track.className = "sla-track";
+    // Scale so the target sits at 2/3 of the bar; overshoot stays visible
+    const scale = target > 0 ? target * 1.5 : Math.max(Number(st.p95_ms) * 1.2, 1);
+    const fill = element("div");
+    fill.className = "sla-fill" + (st.within_sla === false ? " over" : "");
+    fill.style.width = Math.max(2, Math.min(100, (Number(st.p95_ms) / scale) * 100)) + "%";
+    const tick = element("span");
+    tick.className = "sla-tick";
+    tick.style.left = (target > 0 ? (target / scale) * 100 : 100) + "%";
+    track.append(fill, tick);
+    const verdict = element("span", (st.within_sla === false ? "over " : "≤ ") + fmtMs(target));
+    verdict.className = "muted-xs";
+    cell.append(track, verdict);
+    slaTd.append(cell);
+    tr.append(slaTd);
+    tbody.append(tr);
+  }
+}
+
+async function refreshLatency() {
+  try {
+    const res = await apiFetch("/latency/summary");
+    renderLatencyRows("latency-routes", res.routes || {}, ROUTE_LABELS, "No requests recorded yet. Run the probe or use the app.");
+    renderLatencyRows("latency-components", res.components || {}, COMPONENT_LABELS, "No samples yet.");
+  } catch (_) {
+    // Non-fatal: keep last render
+  }
+}
+
+function onTabShown(tabName) {
+  if (latencyTimer) {
+    clearInterval(latencyTimer);
+    latencyTimer = null;
+  }
+  if (tabName === "latency") {
+    refreshLatency();
+    latencyTimer = setInterval(() => {
+      if (!document.hidden) refreshLatency();
+    }, 2000);
+  } else if (tabName === "drift") {
+    refreshTelemetrySummary(true);
+  }
+}
+
+function percentile(values, q) {
+  if (!values.length) return NaN;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((q / 100) * sorted.length) - 1));
+  return sorted[idx];
+}
+
+async function timedFetch(url, options) {
+  const t0 = performance.now();
+  await apiFetch(url, options);
+  return performance.now() - t0;
+}
+
+if (el("latency-probe-btn")) {
+  el("latency-probe-btn").onclick = async () => {
+    if (busy) return;
+    lock(true);
+    const status = el("latency-probe-status");
+    const baseline = {};
+    for (const [k, meta] of Object.entries(featureDescriptions)) baseline[k] = Number(meta.baseline);
+    const probes = [
+      { label: "Prediction + Shapley", url: "/predict/explain?log_interaction=false", n: 15, opts: () => ({
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(baseline) }) },
+      { label: "Health check", url: "/health", n: 10, opts: () => ({}) },
+      { label: "Quiz question list", url: "/assessment/items", n: 5, opts: () => ({}) },
+    ];
+    const results = [];
+    try {
+      if (!Object.keys(baseline).length) throw new Error("Feature metadata not loaded yet. Open the Drift tab once, then retry.");
+      let done = 0;
+      const total = probes.reduce((a, p) => a + p.n, 0);
+      for (const probe of probes) {
+        const times = [];
+        for (let i = 0; i < probe.n; i++) {
+          times.push(await timedFetch(probe.url, probe.opts()));
+          done += 1;
+          status.textContent = "Probing… " + done + "/" + total;
+        }
+        results.push({ label: probe.label, p50: percentile(times, 50), p95: percentile(times, 95) });
+      }
+      await refreshLatency();
+      const lat = await apiFetch("/latency/summary");
+      const serverP95 = {
+        "Prediction + Shapley": lat.routes?.["POST /predict/explain"]?.p95_ms,
+        "Health check": lat.routes?.["GET /health"]?.p95_ms,
+        "Quiz question list": lat.routes?.["GET /assessment/items"]?.p95_ms,
+      };
+      const box = el("latency-probe-results");
+      box.replaceChildren(...results.map(r => {
+        const card = element("div");
+        card.className = "card kpi-card";
+        const lbl = element("span", r.label);
+        lbl.className = "kpi-label";
+        const val = element("strong", fmtMs(r.p95));
+        val.className = "kpi-value";
+        const sub = element("span", "round-trip p95 (p50 " + fmtMs(r.p50) + ") · server p95 " + fmtMs(serverP95[r.label]));
+        sub.className = "muted-xs";
+        card.append(lbl, val, sub);
+        return card;
+      }));
+      box.hidden = false;
+      status.textContent = "Done. Round trip = network + server. The gap between the two numbers is network and TLS overhead (plus a cold start if the container was asleep).";
+    } catch (error) {
+      status.textContent = "Probe failed: " + error.message;
+    } finally {
+      lock(false);
+    }
+  };
+}
+
 select(curriculum);
+const initialTab = (window.location.hash || "").replace("#", "");
+if (initialTab && document.getElementById("tab-" + initialTab)) switchTab(initialTab);
 lock(true);
 Promise.all([
   apiFetch("/tutor/documents")

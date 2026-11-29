@@ -51,8 +51,15 @@ from src.assessment import (  # noqa: E402
     get_hint_for_item,
     sanitize_item_for_student,
 )
+from src.drift_explain import build_drift_narrative  # noqa: E402
 from src.features import ENGINEERED_FEATURES, TARGET_COL  # noqa: E402
-from src.latency_tracker import get_latency_summary, observe_latency_ms  # noqa: E402
+from src.grafana_push import request_grafana_push  # noqa: E402
+from src.latency_tracker import (  # noqa: E402
+    LATENCY_WINDOW,
+    get_latency_summary,
+    latency_sla_ms,
+    observe_latency_ms,
+)
 from src.security import get_configured_admin_key, require_admin_api_key  # noqa: E402
 from src.storage import get_storage, is_postgres_configured  # noqa: E402
 from src.telemetry import (  # noqa: E402
@@ -125,6 +132,53 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+_LATENCY_SKIP_PREFIXES = (
+    "/metrics",
+    "/latency",
+    "/tutor/assets",
+    "/assets",
+    "/docs",
+    "/redoc",
+    "/openapi",
+)
+
+
+class RouteLatencyMiddleware:
+    """Pure-ASGI per-route latency recorder (``"POST /predict"``-style components).
+
+    Uses the matched route *template* (``/tutor/documents/{document_id}``) so label
+    cardinality stays bounded, and skips scrape/static/self-polling paths.
+    """
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        start = time.perf_counter()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            route_path = getattr(scope.get("route"), "path", None)
+            # Skip scrape/self-polling paths and the Study Room's own page + static assets
+            if (
+                route_path
+                and route_path not in ("/", "/tutor/")
+                and not route_path.startswith(_LATENCY_SKIP_PREFIXES)
+            ):
+                try:
+                    observe_latency_ms(
+                        f"{scope.get('method', 'GET')} {route_path}",
+                        (time.perf_counter() - start) * 1000.0,
+                    )
+                except Exception:
+                    pass
+
+
+app.add_middleware(RouteLatencyMiddleware)
 
 # ---------------------------------------------------------------------------
 # Prometheus metric definitions
@@ -658,6 +712,7 @@ def reload_active_model(
         MODEL_RELOAD_COUNTER.labels(status="success").inc()
         _set_active_model_info_metric(version, loaded, source)
 
+    request_grafana_push()
     return {
         "status": "reloaded",
         "previous_version": previous_version,
@@ -1552,6 +1607,11 @@ def reload_model(body: Optional[ModelReloadRequest] = None):
     )
 
 
+def _after_retrain_job() -> None:
+    _sync_drift_and_retrain_metrics()
+    request_grafana_push()
+
+
 @app.post("/model/retrain", tags=["Model"], dependencies=[Depends(require_admin_api_key)])
 def trigger_retrain(body: Optional[RetrainTriggerRequest] = None):
     """Run drift-gated retraining (sync or out-of-band async) with optional Shadow deploy."""
@@ -1576,7 +1636,7 @@ def trigger_retrain(body: Optional[RetrainTriggerRequest] = None):
         "output_dir": drift_dir,
         "on_shadow_ready": _on_shadow,
         "on_hot_reload": _on_reload,
-        "on_complete": _sync_drift_and_retrain_metrics,
+        "on_complete": _after_retrain_job,
     }
     if req.async_mode:
         return submit_async_retrain_job(**job_kwargs)
@@ -1827,8 +1887,19 @@ _warmup_latency_gauges()
 
 @app.get("/latency/summary", tags=["Monitoring"])
 def latency_summary_endpoint():
-    """Return rolling millisecond P50/P95/P99 latency quantiles across all components."""
-    return {"components": get_latency_summary()}
+    """Rolling millisecond P50/P95/P99 per API route and internal component, with SLA targets.
+
+    ``routes`` are end-to-end HTTP timings per route template; ``components`` are inner
+    stages (model scoring, Shapley XAI, Postgres pool, Gemini RAG).
+    """
+    summary = get_latency_summary()
+    routes = {k: v for k, v in summary.items() if " " in k}
+    components = {k: v for k, v in summary.items() if " " not in k}
+    for name, stats in {**routes, **components}.items():
+        target = latency_sla_ms(name)
+        stats["sla_p95_ms"] = target
+        stats["within_sla"] = stats["p95_ms"] <= target
+    return {"routes": routes, "components": components, "window_size": LATENCY_WINDOW}
 
 
 @app.post("/predict", response_model=PredictionResponse, tags=["Prediction"])
@@ -1877,9 +1948,11 @@ def predict_explain(features: StudentFeatures, log_interaction: bool = True):
     response = _format_prediction_response(pred_int, prob_actual)
 
     interaction_id = uuid.uuid4().hex[:12]
-    _record_live_scoring_metrics(preds, probs)
-    _score_shadow_nonfatal(df, preds, interaction_ids=[interaction_id])
+    # log_interaction=false is a diagnostic call (e.g. the latency probe): it must not move
+    # live-traffic stats (intervention ratio, shadow agreement) or the drift window.
     if log_interaction:
+        _record_live_scoring_metrics(preds, probs)
+        _score_shadow_nonfatal(df, preds, interaction_ids=[interaction_id])
         _log_predictions_nonfatal(
             [features], [response], source="tutor_xai", session_id=interaction_id
         )
@@ -1985,6 +2058,7 @@ def log_telemetry_feedback(body: TelemetryFeedbackRequest):
     watermark = int(retrain_doc.get("watermark_rows", 0))
     stats = get_live_buffer_stats(watermark_rows=watermark)
     _sync_drift_and_retrain_metrics()
+    request_grafana_push()
     return {
         **res.model_dump(),
         "logged": True,
@@ -2041,6 +2115,7 @@ def check_window_drift():
         log_to_mlflow=False,
     )
     _sync_drift_and_retrain_metrics()
+    request_grafana_push()
     md = drift.get("model_drift") or {}
     return {
         "window_rows": len(win_all),
@@ -2087,6 +2162,7 @@ def telemetry_summary():
     retrain_doc = _get_latest_retrain_status(drift_dir)
     watermark = int(retrain_doc.get("watermark_rows", 0))
     buf_stats = get_live_buffer_stats(watermark_rows=watermark)
+    drift_doc = _get_latest_drift_summary(drift_dir)
     return {
         "active_model_version": _model_version,
         "model_source": _model_source,
@@ -2100,7 +2176,8 @@ def telemetry_summary():
         "labeled_interactions_count": buf_stats["labeled_rows"],
         "live_intervention_rate": buf_stats["intervention_rate"],
         "feature_descriptions": FEATURE_DESCRIPTIONS,
-        "drift": _get_latest_drift_summary(drift_dir),
+        "drift": drift_doc,
+        "drift_narrative": build_drift_narrative(drift_doc, window_rows=buf_stats["window_rows"]),
         "retrain": retrain_doc,
     }
 
@@ -2178,6 +2255,7 @@ def reset_telemetry_endpoint(
     if rollback_to_baseline and os.path.exists(DEFAULT_MODEL_PATH):
         out["reload_result"] = reload_active_model(model_path=DEFAULT_MODEL_PATH)
     _sync_drift_and_retrain_metrics(force=True)
+    request_grafana_push()
     return out
 
 
@@ -2276,6 +2354,7 @@ def simulate_telemetry(body: SimulateRequest):
             )
 
     _sync_drift_and_retrain_metrics()
+    request_grafana_push()
 
     return {
         "profile": body.profile,
@@ -2555,6 +2634,7 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
         PREDICTION_LATENCY.labels(endpoint="/predict").observe(latency)
     if not is_postgres_configured():
         _sync_drift_and_retrain_metrics()
+        request_grafana_push()
 
     # 3-tier pedagogical policy for live practice (preserves raw model P(correct) & 0.50 contract):
     # - mastery: P >= 0.50

@@ -340,23 +340,12 @@ def compute_drift_report(
     drift_results["html_path"] = html_path
     drift_results["json_path"] = json_path
 
-    feature_details: dict[str, dict] = {}
-    for col in shared_features:
-        ref_s = pd.to_numeric(reference_df[col], errors="coerce").dropna()
-        cur_s = pd.to_numeric(current_df[col], errors="coerce").dropna()
-        r_mean = round(float(ref_s.mean()), 4) if len(ref_s) else 0.0
-        c_mean = round(float(cur_s.mean()), 4) if len(cur_s) else 0.0
-        score = float(drift_results.get("feature_drift_scores", {}).get(col, 0.0))
-        if score == 0.0 and len(ref_s) and len(cur_s):
-            score = round(float(ks_2samp(ref_s.to_numpy(), cur_s.to_numpy()).statistic), 6)
-            drift_results.setdefault("feature_drift_scores", {})[col] = score
-        feature_details[col] = {
-            "drifted": bool(drift_results["feature_drift"].get(col, False)),
-            "drift_score": round(score, 4),
-            "ref_mean": r_mean,
-            "cur_mean": c_mean,
-            "delta": round(c_mean - r_mean, 4),
-        }
+    # Engine-independent KS stat / p-value, human-unit deltas, histograms & impact direction
+    from src.drift_explain import build_feature_details
+
+    feature_details = build_feature_details(
+        reference_df, current_df, shared_features, drift_results["feature_drift"]
+    )
     drift_results["feature_details"] = feature_details
 
     summary_payload = {

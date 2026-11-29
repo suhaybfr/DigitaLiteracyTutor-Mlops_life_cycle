@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Digital Literacy Assistant · Study room &amp; MLOps</title>
-  <link rel="stylesheet" href="/tutor/assets/study.css?v=m9">
-  <script defer src="/tutor/assets/study.js?v=m9"></script>
+  <link rel="stylesheet" href="/tutor/assets/study.css?v=m10">
+  <script defer src="/tutor/assets/study.js?v=m10"></script>
 </head>
 <body>
   <header class="site-header">
@@ -28,6 +28,9 @@
         </button>
         <button type="button" role="tab" class="tab-btn" data-tab="drift" aria-selected="false">
           Drift &amp; Retraining
+        </button>
+        <button type="button" role="tab" class="tab-btn" data-tab="latency" aria-selected="false">
+          Latency
         </button>
       </nav>
 
@@ -428,92 +431,216 @@
     <!-- =================================================================== -->
     <section id="tab-drift" class="tab-view" aria-label="Drift and Retraining" hidden>
       <div class="stack">
+        <!-- 1. Verdict: is live data still like the training data? -->
+        <div id="drift-verdict" class="card verdict-card" data-status="no_data">
+          <div class="verdict-top">
+            <span id="verdict-badge" class="verdict-badge"><span class="dot"></span><span id="verdict-badge-text">No check yet</span></span>
+            <span id="verdict-meta" class="muted-xs"></span>
+          </div>
+          <h2 id="verdict-headline" class="verdict-headline">No drift check has run yet</h2>
+          <p id="verdict-summary" class="verdict-summary">Drift means the students the model sees today no longer look like the students it was trained on. Run step 1 below to see it detected live.</p>
+          <ul id="verdict-reasons" class="verdict-reasons" hidden></ul>
+          <p class="verdict-next"><strong>Next step:</strong> <span id="verdict-next">Inject a Normal batch, then a Drifted cohort.</span></p>
+        </div>
+
         <div class="kpi-row">
           <div class="card kpi-card">
-            <span class="kpi-label">Active Window / Total Logged</span>
+            <span class="kpi-label">Live rows in window / total</span>
             <strong id="stat-rows" class="kpi-value">0 / 0</strong>
-            <span class="muted-xs">Persisted in <code id="stat-storage-label">data/live/interactions.csv</code></span>
+            <span class="muted-xs">Stored in <code id="stat-storage-label">data/live/interactions.csv</code></span>
           </div>
           <div class="card kpi-card">
-            <span class="kpi-label">Covariate Drift Share</span>
+            <span class="kpi-label">Features drifted (input drift)</span>
             <strong id="stat-drift" class="kpi-value">0% (0/11)</strong>
-            <span class="muted-xs">Two-sample KS test (threshold ≥ 30%)</span>
+            <span class="muted-xs">Alarm at ≥ 30% of the 11 features</span>
           </div>
           <div class="card kpi-card">
-            <span class="kpi-label">Model / Concept Drift</span>
+            <span class="kpi-label">Model accuracy (performance drift)</span>
             <strong id="stat-mdrift" class="kpi-value">OK</strong>
-            <span class="muted-xs">F1 or Class-0 recall drop ≥ 5%</span>
+            <span class="muted-xs">Alarm when F1 drops ≥ 5% on labelled rows</span>
           </div>
           <div class="card kpi-card">
-            <span class="kpi-label">Retrain Cycles &amp; Gate</span>
+            <span class="kpi-label">Retrains · quality gate</span>
             <strong id="stat-retrains" class="kpi-value">0 · 42/42</strong>
-            <span class="muted-xs">Zero-downtime swap via <code>/model/reload</code></span>
+            <span class="muted-xs">A new model must pass all 42 checks</span>
           </div>
         </div>
 
+        <!-- 2. Guided demo flow -->
         <div class="card">
-          <div class="toolbar">
-            <div class="toolbar-group">
-              <span class="muted-xs">1. Traffic / Window:</span>
-              <button type="button" class="btn-outline sim-btn" data-profile="normal" data-count="80">+80 Normal</button>
-              <button type="button" class="btn-outline sim-btn" data-profile="struggling" data-count="80">+80 Struggling</button>
-              <button type="button" class="btn-outline sim-btn" data-profile="drifted" data-count="120">+120 Drifted Cohort</button>
-              <button type="button" id="check-drift-btn" class="btn-outline" title="Evaluate drift on manual attempts logged in Tutor & Assessment (min 5 rows)">Check Manual Window</button>
-            </div>
-
-            <div class="toolbar-group">
-              <span class="muted-xs">2. Model Lifecycle:</span>
-              <button type="button" id="retrain-shadow-btn" class="btn-solid" title="Run out-of-band async retrain, upload to Azure Blob, and deploy in Shadow Challenger Mode">Retrain → Shadow (Async)</button>
-              <button type="button" id="retrain-btn" class="btn-outline">Retrain &amp; Hot-Reload</button>
-              <button type="button" id="rollback-btn" class="btn-outline">Rollback to v2</button>
-              <button type="button" id="reset-demo-btn" class="btn-outline">Reset Window</button>
-              <button type="button" id="full-reset-btn" class="btn-outline" title="Also clears demo students and uploaded PDFs">Full Demo Reset</button>
-            </div>
-
-            <div id="admin-auth-bar" class="toolbar-group" hidden>
-              <span class="muted-xs">Admin Key:</span>
-              <input id="admin-key-input" type="password" placeholder="Enter ADMIN_API_KEY" style="padding:5px 8px;border:1px solid var(--border-strong);border-radius:5px;font-size:12.5px;width:210px;">
-              <button type="button" id="save-admin-key-btn" class="btn-xs">Unlock Ops</button>
-              <span id="admin-key-status" class="muted-xs"></span>
-            </div>
-
-            <div id="shadow-status-bar" class="toolbar-group" hidden>
-              <span class="muted-xs">3. Shadow Challenger:</span>
-              <span id="shadow-summary-text" class="mono" style="font-size:12.5px;">Inactive</span>
-              <button type="button" id="promote-shadow-btn" class="btn-solid btn-xs">Promote Shadow → Champion</button>
-              <button type="button" id="clear-shadow-btn" class="btn-outline btn-xs">Clear Shadow</button>
-            </div>
+          <div class="section-head">
+            <h2>Run the drift demo</h2>
+            <p class="muted">Four steps, left to right. Every batch is drift-checked automatically, and the verdict above updates after each action.</p>
           </div>
 
-          <div id="drift-explainer" class="callout">
+          <ol class="flow-steps">
+            <li class="flow-step">
+              <span class="flow-num">1</span>
+              <div class="flow-body">
+                <h3>Send student traffic</h3>
+                <p class="muted-xs"><strong>Normal</strong> looks like the training cohort. <strong>Struggling</strong> is harder but familiar. <strong>Drifted</strong> is a new cohort that uses many more hints and tries.</p>
+                <div class="flow-actions">
+                  <button type="button" class="btn-outline sim-btn" data-profile="normal" data-count="80">+80 Normal</button>
+                  <button type="button" class="btn-outline sim-btn" data-profile="struggling" data-count="80">+80 Struggling</button>
+                  <button type="button" class="btn-outline sim-btn" data-profile="drifted" data-count="120">+120 Drifted</button>
+                </div>
+              </div>
+            </li>
+            <li class="flow-step">
+              <span class="flow-num">2</span>
+              <div class="flow-body">
+                <h3>Detect drift</h3>
+                <p class="muted-xs">Each feature's live distribution is compared with training using a KS test. To check your own quiz attempts instead (5 or more), use the button below.</p>
+                <div class="flow-actions">
+                  <button type="button" id="check-drift-btn" class="btn-outline" title="Evaluate drift on attempts logged in Tutor &amp; Assessment (min 5 rows)">Check my quiz attempts</button>
+                </div>
+              </div>
+            </li>
+            <li class="flow-step">
+              <span class="flow-num">3</span>
+              <div class="flow-body">
+                <h3>Retrain</h3>
+                <p class="muted-xs">Train on the live window plus the training data. The candidate goes live only if it passes all 42 quality checks.</p>
+                <div class="flow-actions">
+                  <button type="button" id="retrain-shadow-btn" class="btn-solid" title="Async retrain, upload to Azure Blob, deploy as a Shadow Challenger">Retrain → Shadow</button>
+                  <button type="button" id="retrain-btn" class="btn-outline" title="Retrain and swap the live model immediately if it passes">Retrain &amp; Hot-Reload</button>
+                </div>
+                <div id="shadow-status-bar" class="flow-shadow" hidden>
+                  <span class="muted-xs">Shadow challenger:</span>
+                  <span id="shadow-summary-text" class="mono">Inactive</span>
+                  <button type="button" id="promote-shadow-btn" class="btn-solid btn-xs">Promote → Champion</button>
+                  <button type="button" id="clear-shadow-btn" class="btn-outline btn-xs">Clear</button>
+                </div>
+              </div>
+            </li>
+            <li class="flow-step">
+              <span class="flow-num">4</span>
+              <div class="flow-body">
+                <h3>Verify or undo</h3>
+                <p class="muted-xs">Re-send the Drifted cohort to confirm the new model absorbed it. Roll back or reset at any time.</p>
+                <div class="flow-actions">
+                  <button type="button" id="rollback-btn" class="btn-outline">Rollback to v2</button>
+                  <button type="button" id="reset-demo-btn" class="btn-outline" title="Clear live rows and drift history, keep the model">Reset Window</button>
+                  <button type="button" id="full-reset-btn" class="btn-outline" title="Also clears demo students, uploaded PDFs and retrained models">Full Demo Reset</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+
+          <div id="admin-auth-bar" class="toolbar-group" hidden>
+            <span class="muted-xs">Admin key:</span>
+            <input id="admin-key-input" type="password" placeholder="Enter ADMIN_API_KEY" class="admin-key-input">
+            <button type="button" id="save-admin-key-btn" class="btn-xs">Unlock Ops</button>
+            <span id="admin-key-status" class="muted-xs"></span>
+          </div>
+
+          <div id="drift-explainer" class="callout" aria-live="polite">
             <span id="drift-dot" class="dot"></span>
             <div class="callout-body">
-              <strong id="drift-headline">Ready — Active Window Clean</strong>
-              <p id="drift-explainer-text">
-                Inject a batch above (or log ≥5 manual attempts in <em>Tutor &amp; Assessment</em> and click <strong>Check Manual Window</strong>) to run two-sample KS and concept drift tests.
-              </p>
+              <strong id="drift-headline">Ready</strong>
+              <p id="drift-explainer-text">The result of your last action appears here.</p>
             </div>
           </div>
           <p id="mlops-error" class="note error-note" role="alert"></p>
+        </div>
 
-          <div class="table-meta-row">
-            <span class="muted-xs" id="drift-table-caption">Feature distribution comparison (Active Window vs Active Reference)</span>
+        <!-- 3. Why: feature-by-feature explanation -->
+        <div class="card">
+          <div class="section-head split-head">
+            <div>
+              <h2>What changed, feature by feature</h2>
+              <p class="muted" id="drift-table-caption">Live window compared with the training reference. Most-shifted features come first.</p>
+            </div>
+            <div class="hist-legend muted-xs">
+              <span><i class="swatch swatch-ref"></i>Training</span>
+              <span><i class="swatch swatch-live"></i>Live</span>
+            </div>
           </div>
 
-          <table class="data-table">
+          <div id="feature-grid" class="feature-grid">
+            <p class="empty-cell">Send a batch in step 1 to see how each of the 11 features changed.</p>
+          </div>
+
+          <details class="method-details">
+            <summary>How is drift measured?</summary>
+            <ul>
+              <li><strong>Per feature:</strong> a two-sample Kolmogorov–Smirnov (KS) test compares the live values with the training values. The KS statistic runs from 0 (identical distributions) to 1 (no overlap).</li>
+              <li><strong>A feature counts as drifted</strong> when the difference is statistically real (p &lt; 0.05) <em>and</em> large enough to matter (KS ≥ 0.10, the tick on each bar).</li>
+              <li><strong>Input drift</strong> fires when 30% or more of the 11 features drift. The model may still be right, but it is scoring unfamiliar students.</li>
+              <li><strong>Performance drift</strong> fires when F1 (or recall on struggling students) drops 5% or more on labelled live attempts. The model is measurably wrong more often.</li>
+              <li><strong>Direction</strong> tells you which way a shift pushes predictions: toward <em>struggling</em> (more hints, more tries, lower accuracy) or toward <em>mastery</em>.</li>
+            </ul>
+          </details>
+
+          <details class="method-details">
+            <summary>Raw statistics table</summary>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Feature</th>
+                  <th>Training</th>
+                  <th>Live</th>
+                  <th>Mean Δ</th>
+                  <th>KS statistic</th>
+                  <th>p-value</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="drift-tbody">
+                <tr><td colspan="7" class="empty-cell">No drift check yet.</td></tr>
+              </tbody>
+            </table>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 5: API LATENCY                                              -->
+    <!-- =================================================================== -->
+    <section id="tab-latency" class="tab-view" aria-label="API Latency" hidden>
+      <div class="stack">
+        <div class="card">
+          <div class="section-head split-head">
+            <div>
+              <h2>API latency</h2>
+              <p class="muted">Server-side time per request over the last 250 calls of each route. Refreshes every 2 s while this tab is open, so you can verify the numbers live.</p>
+            </div>
+            <a id="grafana-latency-link" class="meta-link" href="http://localhost:3000/d/student-perf-latency" target="_blank" rel="noopener">Open in Grafana ↗</a>
+          </div>
+          <div class="flow-actions">
+            <button type="button" id="latency-probe-btn" class="btn-solid">Run latency probe</button>
+            <span id="latency-probe-status" class="muted-xs">Sends 30 safe read-only requests (no telemetry logged) and compares server time with the round trip from your browser.</span>
+          </div>
+          <div id="latency-probe-results" class="kpi-row" hidden></div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <h2>Endpoints</h2>
+            <p class="muted">End-to-end handler time per route. The bar shows p95 against its target, and the tick marks the target.</p>
+          </div>
+          <table class="data-table latency-table">
             <thead>
-              <tr>
-                <th>Feature</th>
-                <th>Description</th>
-                <th>Reference Mean</th>
-                <th>Live Window Mean</th>
-                <th>Shift (Δ)</th>
-                <th>KS Statistic</th>
-                <th>Status</th>
-              </tr>
+              <tr><th>Endpoint</th><th>Calls</th><th>p50</th><th>p95</th><th>p99</th><th>Last</th><th>p95 vs target</th></tr>
             </thead>
-            <tbody id="drift-tbody">
-              <tr><td colspan="7" class="empty-cell">Inject a traffic batch above to inspect per-feature KS statistics across all 11 features.</td></tr>
+            <tbody id="latency-routes">
+              <tr><td colspan="7" class="empty-cell">No requests recorded yet. Run the probe or use the app.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <h2>Inside a request</h2>
+            <p class="muted">Time spent in each internal stage: model scoring, Shapley explanation, database, and Gemini.</p>
+          </div>
+          <table class="data-table latency-table">
+            <thead>
+              <tr><th>Stage</th><th>Calls</th><th>p50</th><th>p95</th><th>p99</th><th>Last</th><th>p95 vs target</th></tr>
+            </thead>
+            <tbody id="latency-components">
+              <tr><td colspan="7" class="empty-cell">No samples yet.</td></tr>
             </tbody>
           </table>
         </div>
