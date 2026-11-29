@@ -44,6 +44,11 @@ def _rewrite_datasource(node: Any, uid: str) -> Any:
 
 def _detect_prometheus_uid(base: str, headers: dict[str, str]) -> str:
     resp = requests.get(f"{base}/api/datasources", headers=headers, timeout=20)
+    if resp.status_code in (401, 403):
+        # Editor service accounts often cannot list datasources; Grafana Cloud's default
+        # hosted Prometheus datasource UID is "grafanacloud-prom".
+        print("Cannot list datasources (HTTP %d); using 'grafanacloud-prom'." % resp.status_code)
+        return "grafanacloud-prom"
     resp.raise_for_status()
     proms = [d for d in resp.json() if d.get("type") == "prometheus"]
     if not proms:
