@@ -414,6 +414,35 @@ class TestModelRegistryWorkflow:
         assert verified["version"] == "1"
         assert verified["f1_score"] == pytest.approx(0.9621)
 
+        # 6. Production bug: an operator approved a candidate whose offline F1 was a hair lower
+        # than the registry champion; it served in production but stayed @challenger.
+        # force_promote makes @champion follow the approval and clears the stale @challenger.
+        assert str(client.get_model_version_by_alias(model_name, "challenger").version) == "2"
+        res_forced = register_and_promote_champion(
+            model_name=model_name,
+            run_id=weak_run.info.run_id,
+            experiment_name=exp_name,
+            tracking_uri=db_uri,
+            enforce_gate=False,
+            force_promote=True,
+        )
+        assert res_forced["version"] == "2" and res_forced["promoted"] is True
+        assert res_forced["created_new_version"] is False
+        assert str(client.get_model_version_by_alias(model_name, "champion").version) == "2"
+        assert "challenger" not in client.get_registered_model(model_name).aliases
+        assert client.get_model_version(model_name, "1").tags["deployment_status"] == (
+            "archived_champion"
+        )
+
+        # 7. Reconciliation CLI path: point @champion back at an existing version, no new one
+        from src.register_model import set_champion_alias
+
+        rec = set_champion_alias("1", model_name=model_name, tracking_uri=db_uri)
+        assert rec == {"model_name": model_name, "previous_champion": "2", "champion": "1",
+                       "alias_applied": True}
+        assert str(client.get_model_version_by_alias(model_name, "champion").version) == "1"
+        assert len(client.search_model_versions(f"name='{model_name}'")) == 2
+
 
 # ---------------------------------------------------------------------------
 # 6. 11-Feature Drift Monitoring (`src/monitoring.py`)

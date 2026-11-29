@@ -162,6 +162,59 @@ def _set_alias_and_tags(
     return alias_applied
 
 
+def _clear_alias_if_points_to(
+    client: MlflowClient, model_name: str, alias: str, version: str
+) -> None:
+    """Drop ``alias`` when it names ``version`` (a promoted model is no longer a challenger)."""
+    try:
+        if str(client.get_model_version_by_alias(model_name, alias).version) == str(version):
+            client.delete_registered_model_alias(model_name, alias)
+    except Exception:
+        pass
+
+
+def set_champion_alias(
+    version: str,
+    model_name: str = REGISTRY_MODEL_NAME,
+    tracking_uri: str | None = None,
+    experiment_name: str = DEFAULT_EXPERIMENT,
+) -> dict[str, Any]:
+    """Point ``@champion`` at an existing version (registry reconciliation; no new version).
+
+    The previous champion is tagged ``archived_champion`` and a ``@challenger`` alias on the
+    new champion is removed. Nothing is retrained, re-registered or redeployed.
+    """
+    active_uri = tracking_uri or setup_mlflow(experiment_name=experiment_name)
+    client = MlflowClient(tracking_uri=active_uri)
+    target = client.get_model_version(model_name, str(version))  # raises if it doesn't exist
+    _, prev_version = get_champion_f1(client, model_name)
+    if prev_version is not None and str(prev_version) != str(target.version):
+        try:
+            client.set_model_version_tag(
+                model_name, str(prev_version), "deployment_status", "archived_champion"
+            )
+        except MlflowException:
+            pass
+    alias_applied = _set_alias_and_tags(
+        client,
+        model_name=model_name,
+        version=str(target.version),
+        alias=CHAMPION_ALIAS,
+        tags={"deployment_status": CHAMPION_ALIAS},
+    )
+    _clear_alias_if_points_to(client, model_name, CHALLENGER_ALIAS, str(target.version))
+    print(
+        f"[Registry] @champion: v{prev_version} -> v{target.version} "
+        f"(alias_set={alias_applied})"
+    )
+    return {
+        "model_name": model_name,
+        "previous_champion": prev_version,
+        "champion": str(target.version),
+        "alias_applied": alias_applied,
+    }
+
+
 def register_and_promote_champion(
     model_name: str = REGISTRY_MODEL_NAME,
     run_id: str | None = None,
@@ -170,8 +223,14 @@ def register_and_promote_champion(
     enforce_gate: bool = True,
     metrics_path: str | Path = DEFAULT_METRICS_PATH,
     artifact_subpath: str = "model",
+    force_promote: bool = False,
 ) -> dict[str, Any]:
-    """Idempotently register a validated model run and promote it if it beats/matches champion."""
+    """Idempotently register a validated model run and promote it if it beats/matches champion.
+
+    ``force_promote=True`` is for an operator-approved model that is already serving: the
+    quality gate still applies, but the registry follows the human decision instead of its
+    own offline-F1 comparison, so ``@champion`` always names the model in production.
+    """
     if enforce_gate:
         gate = validate_baseline_metrics(metrics_path=metrics_path, require_artifact=False)
         if not gate["passed"]:
@@ -221,7 +280,9 @@ def register_and_promote_champion(
 
     # Promote if first champion, re-confirming current champion run, or strictly improving F1
     same_as_champion = prev_version is not None and str(mv.version) == str(prev_version)
-    should_promote = prev_version is None or same_as_champion or (candidate_f1 > prev_f1)
+    should_promote = (
+        force_promote or prev_version is None or same_as_champion or (candidate_f1 > prev_f1)
+    )
 
     common_tags = {
         "model_family": model_family,
@@ -249,6 +310,7 @@ def register_and_promote_champion(
             alias=CHAMPION_ALIAS,
             tags={**common_tags, "deployment_status": CHAMPION_ALIAS},
         )
+        _clear_alias_if_points_to(client, model_name, CHALLENGER_ALIAS, str(mv.version))
         promoted = True
         print(
             f"[Registry] Champion active: {model_name} v{mv.version} "
@@ -352,6 +414,12 @@ def _parse_args() -> argparse.Namespace:
         help="Verify existing registered champion without creating new versions",
     )
     parser.add_argument(
+        "--set-champion",
+        metavar="VERSION",
+        default=None,
+        help="Reconcile: point @champion at an existing registered VERSION (no new version)",
+    )
+    parser.add_argument(
         "--skip-gate",
         action="store_true",
         help="Skip local baseline_metrics.json quality gate check before registration",
@@ -361,6 +429,11 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    if args.set_champion:
+        set_champion_alias(
+            args.set_champion, model_name=args.model_name, experiment_name=args.experiment
+        )
+        return 0
     if args.verify_only:
         verify_registered_model(
             model_name=args.model_name,

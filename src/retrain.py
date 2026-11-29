@@ -820,11 +820,16 @@ def approve_pending_candidate(
                 tracking_uri=pending["tracking_uri"],
                 enforce_gate=True,
                 metrics_path=str(output_dir / "retrain_candidate_metrics.json"),
+                # The operator's approval is the promotion decision: the model is about to
+                # serve, so @champion must follow it (not the registry's own F1 rule).
+                force_promote=True,
             )
             if (reg_result or {}).get("version"):
                 version = f"random_forest_retrained_v{reg_result['version']}"
         except Exception as exc:
-            print(f"[Retrain] Notice: MLflow registry step skipped ({exc})")
+            reg_result = {"error": f"{type(exc).__name__}: {exc}", "promoted": False}
+            print(f"[Retrain] WARNING: registry promotion failed ({exc}); @champion is stale")
+    registry_in_sync = bool((reg_result or {}).get("promoted")) if reg_result else None
 
     all_live = load_live_interactions(labeled_only=False)
     total_live = int(len(all_live))
@@ -862,6 +867,7 @@ def approve_pending_candidate(
         "dataset_drifted": bool(post_drift.get("dataset_drifted", False)),
         "pending_approval": None,
         "registry": reg_result,
+        "registry_in_sync": registry_in_sync,
     }
     _write_status(status_file, payload)
     _page_on_retrain_outcome(
