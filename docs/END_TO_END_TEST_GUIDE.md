@@ -55,22 +55,94 @@ alias jq_='python3 -m json.tool'  # pretty-print JSON without installing jq
 
 ### 0.4 How the pieces fit together
 
+The system is easiest to understand as three short stories. (These diagrams render on
+GitHub and in most Markdown viewers.)
+
+#### Picture 1: What runs where
+
+There is **one app**, running on Azure. Everything else is a service it talks to.
+
+```mermaid
+flowchart LR
+    U["👩‍🎓 Students<br/>use the Student app"]
+    O["🧑‍💻 You (operator)<br/>use the MLOps Console"]
+
+    subgraph AZ["Azure"]
+        direction TB
+        API["The app (FastAPI)<br/>both websites + the model<br/>+ the Socratic tutor"]
+        JOB["Retrain job<br/>runs every 6 hours"]
+    end
+
+    subgraph SV["Services the app uses"]
+        direction TB
+        DB[("Supabase<br/>database + PDF files")]
+        DH["DagsHub<br/>experiments, charts,<br/>model versions"]
+        GF["Grafana Cloud<br/>live dashboards"]
+        EM["📧 Gmail<br/>alert emails"]
+    end
+
+    U --> API
+    O --> API
+    API <--> DB
+    API --> DH
+    API --> GF
+    API --> EM
+    JOB --> DB
+    JOB --> DH
 ```
- Student app (/tutor)  ──answers──▶  FastAPI on Azure Container Apps  ──rows──▶  Supabase Postgres (Mumbai)
-        │                                   │   ▲                                   (7 tables + pgvector)
-        │ PDFs ─────────────────────────────┼───┼──────────────▶ Supabase Storage (course-pdfs)
-        ▼                                   │   │
- MLOps Console (/console) ──actions──▶  drift checks · retrain · promote · rollback
-                                            │   │
-               every drift check / retrain  │   │ model .pkl files
-                         ▼                  │   ▼
-                 DagsHub MLflow (runs, charts, registry)    Azure Blob (models container)
-                                            │
-            metrics every 10 s + on events  ▼
-                 Grafana Cloud (dashboards, alert rules) ──▶ Gmail alert emails
- GitHub push ─▶ GitHub Actions (6 jobs) ─▶ GHCR image ─▶ Azure deploy
- Every 6 h: Azure Job "student-retrain-worker" ─▶ drift check ─▶ staged candidate ─▶ email
+
+| Platform | Its one job |
+|---|---|
+| **Azure** | Runs the app (both websites, the model, the tutor) and the 6-hourly retrain job. Stores model files. |
+| **Supabase** | The memory: students, quiz questions, every answer, drift results, retrain history, uploaded PDFs. |
+| **DagsHub** | The lab notebook: every training run, comparison chart and drift check, plus which model version is "champion". |
+| **Grafana Cloud** | The live dashboard: health, latency, drift, alerts. |
+| **Gmail** | Tells you when something needs attention. |
+| **GitHub Actions** | Tests every code change and deploys it to Azure automatically. |
+
+#### Picture 2: What happens when a student answers a quiz question
+
+```mermaid
+flowchart TD
+    A["1. Student answers a question<br/>in the Student app"] --> B["2. The app turns the attempt into 11 numbers<br/>(tries, hints used, time taken, past accuracy…)"]
+    B --> C["3. The model predicts:<br/>will this student succeed, or do they need help?"]
+    C --> D{"Needs help?"}
+    D -- yes --> E["4a. Socratic tutor steps in<br/>with a guiding question"]
+    D -- no --> F["4b. Student carries on"]
+    C --> G["5. The attempt is saved in Supabase<br/>(this is the 'live data')"]
+    G --> H["6. Grafana shows it within ~15 seconds"]
 ```
+
+#### Picture 3: How a model gets updated (and why it can't happen by accident)
+
+```mermaid
+flowchart TD
+    S1["1. Live data piles up in Supabase"] --> S2["2. Drift check: do today's students look<br/>different from the training students?"]
+    S2 -- "no" --> OK["Nothing to do ✔"]
+    S2 -- "yes" --> S3["3. Alert email + Grafana alarm<br/>+ a chart logged to DagsHub"]
+    S3 --> S4["4. Retrain a NEW candidate model<br/>(button in the Console, or the 6-hour job)"]
+    S4 --> S5{"5. Passes all 42<br/>quality checks?"}
+    S5 -- "no" --> X["Thrown away.<br/>The current model keeps serving."]
+    S5 -- "yes" --> S6["6. Side-by-side comparison:<br/>candidate vs current model<br/>(Console + DagsHub chart)"]
+    S6 --> S7{"7. You decide"}
+    S7 -- "Promote" --> P["New model serves everyone.<br/>DagsHub marks it champion."]
+    S7 -- "Reject" --> R["Nothing changes."]
+    P -. "Rollback button<br/>any time" .-> BASE["Original model v2<br/>(never modified)"]
+```
+
+#### Where to look for each thing
+
+| You want to see… | Open |
+|---|---|
+| A student taking a quiz | Student app (`/tutor/`) |
+| Why the model predicted something | Console → **Predict & explain** |
+| Whether live students have drifted | Console → **Monitor drift** |
+| A retrain and the decision to promote it | Console → **Retrain & approve** |
+| Why Random Forest was chosen | DagsHub → Experiments → `model_selection_comparison` |
+| The history of every drift check | DagsHub → Experiments → `student_performance_monitoring` |
+| The raw rows (answers, drift, retrains) | Supabase → Table Editor |
+| Live health, latency, drift over time | Grafana dashboards |
+| Whether tests and deployment passed | GitHub → Actions |
 
 ---
 
