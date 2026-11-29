@@ -4,7 +4,7 @@
   "uid": "student-perf-mlops",
   "timezone": "browser",
   "schemaVersion": 38,
-  "version": 4,
+  "version": 5,
   "refresh": "5s",
   "tags": ["mlops", "random-forest", "drift", "retrain", "rag-tutor", "xai"],
   "panels": [
@@ -198,14 +198,21 @@
     },
     {
       "id": 13,
-      "title": "P50 / P95 / P99 Latency (s)",
+      "title": "Inference & XAI Latency — P50 / P95 / P99 (ms)",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 7, "w": 8, "x": 8, "y": 11},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 50}, {"color": "red", "value": 250}]}
+        }
+      },
       "targets": [
-        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "histogram_quantile(0.50, sum(rate(prediction_latency_seconds_bucket[5m])) by (le))", "legendFormat": "p50"},
-        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "histogram_quantile(0.95, sum(rate(prediction_latency_seconds_bucket[5m])) by (le))", "legendFormat": "p95"},
-        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "histogram_quantile(0.99, sum(rate(prediction_latency_seconds_bucket[5m])) by (le))", "legendFormat": "p99"}
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict\", quantile=\"p50\"}", "legendFormat": "Predict p50"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict\", quantile=\"p95\"}", "legendFormat": "Predict p95"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict\", quantile=\"p99\"}", "legendFormat": "Predict p99"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict_explain\", quantile=\"p95\"}", "legendFormat": "Shapley XAI p95"}
       ]
     },
     {
@@ -330,7 +337,7 @@
     {
       "id": 500,
       "type": "row",
-      "title": "Row 5 — Automated Retraining & RAG Tutor",
+      "title": "Row 5 — Automated Retraining, RAG Tutor & Alerting",
       "gridPos": {"h": 1, "w": 24, "x": 0, "y": 32},
       "collapsed": false
     },
@@ -355,11 +362,21 @@
     },
     {
       "id": 25,
-      "title": "Tutor P95 Latency (s)",
+      "title": "RAG Tutor & DB Pool Latency — P95 (ms)",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 6, "w": 5, "x": 11, "y": 33},
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "histogram_quantile(0.95, sum(rate(tutor_latency_seconds_bucket[5m])) by (le))", "legendFormat": "Tutor p95"}]
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 1500}, {"color": "red", "value": 4000}]}
+        }
+      },
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"tutor_ask\", quantile=\"p95\"}", "legendFormat": "Tutor RAG p95"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"db_query\", quantile=\"p95\"}", "legendFormat": "Postgres Pool p95"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"assessment_submit\", quantile=\"p95\"}", "legendFormat": "Quiz Submit p95"}
+      ]
     },
     {
       "id": 26,
@@ -379,6 +396,66 @@
         {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "tutor_indexed_documents_total", "legendFormat": "Docs"},
         {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "tutor_indexed_chunks_total", "legendFormat": "Chunks"}
       ]
+    },
+    {
+      "id": 28,
+      "title": "Alert Notifications — Sent vs Deduplicated (10m)",
+      "type": "timeseries",
+      "description": "Discord/email pages actually delivered vs. repeats suppressed by the ALERT_COOLDOWN_SECONDS dedup window. A high suppressed count means an ongoing incident, not more incidents.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 6, "w": 8, "x": 0, "y": 39},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        }
+      },
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum by (outcome) (increase(alert_notifications_total[10m]))", "legendFormat": "{{outcome}}"}]
+    },
+    {
+      "id": 29,
+      "title": "PDF Quiz Questions Framed (24h)",
+      "type": "stat",
+      "description": "MCQ items auto-generated from uploaded course PDFs (4 per new PDF).",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 6, "w": 4, "x": 8, "y": 39},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        }
+      },
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum(increase(pdf_quiz_questions_generated_total[24h])) or vector(0)", "legendFormat": "Questions"}]
+    },
+    {
+      "id": 30,
+      "title": "RAG Retrieval Top Similarity — Median (15m)",
+      "type": "timeseries",
+      "description": "Median best-chunk cosine similarity per /tutor/ask. A sustained drop means students ask about material the library does not cover.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 6, "w": 6, "x": 12, "y": 39},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        }
+      },
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "histogram_quantile(0.5, sum(rate(tutor_retrieval_top_similarity_bucket[15m])) by (le))", "legendFormat": "Median top similarity"}]
+    },
+    {
+      "id": 31,
+      "title": "Gemini Tokens Consumed (1h)",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 6, "w": 6, "x": 18, "y": 39},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        }
+      },
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum by (token_type) (increase(tutor_tokens_total{token_type!=\"total\"}[1h]))", "legendFormat": "{{token_type}}"}]
     }
   ]
 }

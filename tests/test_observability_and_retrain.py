@@ -420,3 +420,23 @@ def test_retrain_cycle_writes_status_and_preserves_baseline_model(client, tmp_pa
     # Phase 2 champion baseline_model.pkl must NEVER be altered
     if baseline_mtime_before is not None:
         assert baseline.stat().st_mtime == baseline_mtime_before
+
+
+def test_rolling_latency_gauges_and_fast_inference_sla(client, mastery_payload):
+    if not (REPO_ROOT / "models" / "baseline_model.pkl").exists():
+        return
+
+    r1 = client.post("/predict", json=mastery_payload)
+    assert r1.status_code == 200
+    r2 = client.post("/predict/explain", json=mastery_payload)
+    assert r2.status_code == 200
+
+    lat = client.get("/latency/summary").json()["components"]
+    assert "predict" in lat
+    assert "predict_explain" in lat
+    assert lat["predict"]["p95_ms"] < 80.0
+    assert lat["predict_explain"]["p95_ms"] < 150.0
+
+    metrics_text = client.get("/metrics").text
+    assert 'service_latency_ms{component="predict",quantile="p95"}' in metrics_text
+    assert 'service_latency_ms{component="predict_explain",quantile="p95"}' in metrics_text

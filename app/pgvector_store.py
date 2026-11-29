@@ -58,9 +58,9 @@ class PgVectorTutorStore:
             self.ensure_schema()
 
     def _connect(self):
-        import psycopg
+        from src.storage import pooled_pg_connection
 
-        return psycopg.connect(self.dsn, prepare_threshold=None)
+        return pooled_pg_connection(self.dsn)
 
     def ensure_schema(self) -> None:
         if self._schema_ready:

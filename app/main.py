@@ -15,6 +15,8 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Literal, Optional
@@ -33,16 +35,24 @@ from pydantic import BaseModel, ConfigDict, Field  # noqa: E402
 from sklearn.metrics import f1_score  # noqa: E402
 from sklearn.pipeline import Pipeline  # noqa: E402
 
-from src.alerts import is_alerts_configured, send_alert_webhook  # noqa: E402
+from src.alerts import (  # noqa: E402
+    get_alert_cooldown_seconds,
+    get_alert_state,
+    is_alerts_configured,
+    reset_alert_state,
+    send_alert_webhook,
+)
 from src.artifact_store import ModelArtifactStore, is_azure_blob_configured  # noqa: E402
 from src.assessment import (  # noqa: E402
     build_socratic_intervention_prompt,
     compute_11_engineered_features,
     ensure_assessment_items_seeded,
+    get_cached_assessment_item,
     get_hint_for_item,
     sanitize_item_for_student,
 )
 from src.features import ENGINEERED_FEATURES, TARGET_COL  # noqa: E402
+from src.latency_tracker import get_latency_summary, observe_latency_ms  # noqa: E402
 from src.security import get_configured_admin_key, require_admin_api_key  # noqa: E402
 from src.storage import get_storage, is_postgres_configured  # noqa: E402
 from src.telemetry import (  # noqa: E402
@@ -550,6 +560,14 @@ def _load_model_from_sources(
         source = "local_artifact"
         version = version_override or _infer_version_label(model_path, loaded)
 
+    # Disable joblib/loky multi-thread pool sync overhead for low-latency online scoring
+    est = loaded.steps[-1][1] if isinstance(loaded, Pipeline) else loaded
+    if hasattr(est, "n_jobs"):
+        try:
+            est.n_jobs = 1
+        except Exception:
+            pass
+
     return loaded, source, version
 
 
@@ -1043,13 +1061,18 @@ def _build_feature_dataframe(instances: list[StudentFeatures]) -> pd.DataFrame:
 
 
 def _predict_with_probabilities(model: Any, df: pd.DataFrame) -> tuple[list[int], list[float]]:
-    """Return ``(predictions, P(correct=1))`` bounded in ``[0, 1]`` for any estimator."""
-    preds = [int(p) for p in np.asarray(model.predict(df)).tolist()]
-
+    """Return ``(predictions, P(correct=1))`` in a single estimator pass."""
     if hasattr(model, "predict_proba"):
-        probs = np.asarray(model.predict_proba(df), dtype=float)[:, 1]
-        probs = np.clip(probs, 0.0, 1.0)
-    elif hasattr(model, "decision_function"):
+        proba = np.asarray(model.predict_proba(df), dtype=float)
+        classes = list(getattr(model, "classes_", [0, 1]))
+        pos_idx = classes.index(1) if 1 in classes else proba.shape[1] - 1
+        probs = np.clip(proba[:, pos_idx], 0.0, 1.0)
+        prob_list = [float(p) for p in probs.tolist()]
+        preds = [1 if p >= 0.5 else 0 for p in prob_list]
+        return preds, prob_list
+
+    preds = [int(p) for p in np.asarray(model.predict(df)).tolist()]
+    if hasattr(model, "decision_function"):
         margins = np.asarray(model.decision_function(df), dtype=float)
         # Map raw SVM margins onto [0, 1] via numerically stable logistic sigmoid
         probs = 1.0 / (1.0 + np.exp(-np.clip(margins, -40.0, 40.0)))
@@ -1092,6 +1115,43 @@ def _record_live_scoring_metrics(preds: list[int], probs: list[float]) -> None:
         LIVE_INTERVENTION_RATIO.set(_scored_intervention_count / _scored_total_count)
 
 
+_bg_telemetry_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="telemetry-writer")
+_pending_telemetry_lock = threading.Lock()
+_pending_telemetry: set[Future] = set()
+
+
+def _on_telemetry_write_done(fut: Future) -> None:
+    with _pending_telemetry_lock:
+        _pending_telemetry.discard(fut)
+    exc = fut.exception()
+    if exc is not None:
+        print(f"[WARN] Async telemetry write failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
+def _persist_interactions_bg_or_sync(rows: list[dict[str, Any]]) -> None:
+    """Write interactions off the request path on Postgres (sync on the local CSV backend)."""
+    if is_postgres_configured():
+        fut = _bg_telemetry_executor.submit(append_interactions, rows)
+        with _pending_telemetry_lock:
+            _pending_telemetry.add(fut)
+        fut.add_done_callback(_on_telemetry_write_done)
+    else:
+        append_interactions(rows)
+
+
+def flush_pending_telemetry(timeout: float = 10.0) -> int:
+    """Block until queued async interaction writes land (read-after-write consistency).
+
+    Called before any path that reads the live window (drift checks, feedback labelling,
+    resets) so freshly scored rows are never missed or resurrected after a reset.
+    """
+    with _pending_telemetry_lock:
+        pending = list(_pending_telemetry)
+    if pending:
+        wait_futures(pending, timeout=timeout)
+    return len(pending)
+
+
 def _log_predictions_nonfatal(
     instances: list[StudentFeatures],
     results: list[PredictionResponse],
@@ -1119,7 +1179,7 @@ def _log_predictions_nonfatal(
                 }
             )
             rows.append(rec)
-        append_interactions(rows)
+        _persist_interactions_bg_or_sync(rows)
     except Exception:
         pass
 
@@ -1499,6 +1559,7 @@ def trigger_retrain(body: Optional[RetrainTriggerRequest] = None):
 
     req = body or RetrainTriggerRequest()
     drift_dir = Path(os.environ.get("DRIFT_REPORTS_DIR", str(DRIFT_REPORTS_DIR)))
+    flush_pending_telemetry()
 
     def _on_shadow(path: str, version: str, uri: Optional[str]) -> dict[str, Any]:
         return deploy_shadow_model(model_path=path, artifact_uri=uri, version_label=version)
@@ -1621,19 +1682,26 @@ def shadow_clear():
     return clear_shadow_model()
 
 
-def _compute_local_xai(model: Any, features: StudentFeatures) -> dict[str, Any]:
+_SHAPLEY_N_PERMS = 24
+_SHAPLEY_RNG = np.random.default_rng(42)
+_SHAPLEY_PERMS = np.array(
+    [_SHAPLEY_RNG.permutation(len(FEATURE_COLS)) for _ in range(_SHAPLEY_N_PERMS)]
+)
+_SHAPLEY_BASELINE_VEC = np.array(
+    [float(FEATURE_DESCRIPTIONS[c]["baseline"]) for c in FEATURE_COLS], dtype=float
+)
+
+
+def _compute_local_xai(
+    model: Any, features: StudentFeatures, return_actual_prob: bool = False
+) -> Any:
     """Compute fast permutation-Shapley feature attributions summing to P(x) - P(baseline)."""
     inst_dict = features.model_dump()
     n_feats = len(FEATURE_COLS)
     x_vec = np.array([float(inst_dict[c]) for c in FEATURE_COLS], dtype=float)
-    b_vec = np.array(
-        [float(FEATURE_DESCRIPTIONS[c]["baseline"]) for c in FEATURE_COLS], dtype=float
-    )
-
-    # Vectorized Monte-Carlo Shapley over M=24 fixed permutations (2 + 24*11 = 266 rows, <8ms)
-    n_perms = 24
-    rng = np.random.default_rng(42)
-    perms = np.array([rng.permutation(n_feats) for _ in range(n_perms)])
+    b_vec = _SHAPLEY_BASELINE_VEC
+    n_perms = _SHAPLEY_N_PERMS
+    perms = _SHAPLEY_PERMS
 
     eval_rows = [x_vec.copy(), b_vec.copy()]
     for p_idx in range(n_perms):
@@ -1724,13 +1792,43 @@ def _compute_local_xai(model: Any, features: StudentFeatures) -> dict[str, Any]:
         )
         scaffolding_mode = "Light Socratic Extension — verify reasoning and pose transfer question"
 
-    return {
+    result_doc = {
         "baseline_probability": round(prob_baseline, 4),
         "decision_threshold": 0.5,
         "summary": summary,
         "scaffolding_mode": scaffolding_mode,
         "attributions": attributions,
     }
+    if return_actual_prob:
+        return result_doc, prob_actual
+    return result_doc
+
+
+def _warmup_latency_gauges() -> None:
+    """Run a 1-row warm-up pass at startup so Grafana latency panels never show No data."""
+    if _model is None:
+        return
+    try:
+        sample = StudentFeatures(
+            **{col: float(FEATURE_DESCRIPTIONS[col]["baseline"]) for col in FEATURE_COLS}
+        )
+        t0 = time.perf_counter()
+        _predict_with_probabilities(_model, _build_feature_dataframe([sample]))
+        observe_latency_ms("predict", (time.perf_counter() - t0) * 1000.0)
+        t1 = time.perf_counter()
+        _compute_local_xai(_model, sample)
+        observe_latency_ms("predict_explain", (time.perf_counter() - t1) * 1000.0)
+    except Exception:
+        pass
+
+
+_warmup_latency_gauges()
+
+
+@app.get("/latency/summary", tags=["Monitoring"])
+def latency_summary_endpoint():
+    """Return rolling millisecond P50/P95/P99 latency quantiles across all components."""
+    return {"components": get_latency_summary()}
 
 
 @app.post("/predict", response_model=PredictionResponse, tags=["Prediction"])
@@ -1752,8 +1850,9 @@ def predict(features: StudentFeatures):
     _score_shadow_nonfatal(df, preds)
     _log_predictions_nonfatal([features], [response], source="api_predict")
 
+    latency = time.perf_counter() - start
+    observe_latency_ms("predict", latency * 1000.0)
     if _PROMETHEUS_AVAILABLE:
-        latency = time.perf_counter() - start
         PREDICTION_COUNTER.labels(endpoint="/predict", result=str(response.prediction)).inc()
         PREDICTION_LATENCY.labels(endpoint="/predict").observe(latency)
 
@@ -1772,9 +1871,10 @@ def predict_explain(features: StudentFeatures, log_interaction: bool = True):
         raise HTTPException(status_code=503, detail=str(exc))
 
     df = _build_feature_dataframe([features])
-    preds, probs = _predict_with_probabilities(model, df)
-    response = _format_prediction_response(preds[0], probs[0])
-    explanation = _compute_local_xai(model, features)
+    explanation, prob_actual = _compute_local_xai(model, features, return_actual_prob=True)
+    pred_int = 1 if prob_actual >= 0.5 else 0
+    preds, probs = [pred_int], [prob_actual]
+    response = _format_prediction_response(pred_int, prob_actual)
 
     interaction_id = uuid.uuid4().hex[:12]
     _record_live_scoring_metrics(preds, probs)
@@ -1784,8 +1884,9 @@ def predict_explain(features: StudentFeatures, log_interaction: bool = True):
             [features], [response], source="tutor_xai", session_id=interaction_id
         )
 
+    latency = time.perf_counter() - start
+    observe_latency_ms("predict_explain", latency * 1000.0)
     if _PROMETHEUS_AVAILABLE:
-        latency = time.perf_counter() - start
         PREDICTION_COUNTER.labels(endpoint="/predict", result=str(response.prediction)).inc()
         PREDICTION_LATENCY.labels(endpoint="/predict").observe(latency)
 
@@ -1826,8 +1927,9 @@ def predict_batch(request: BatchPredictionRequest):
     _score_shadow_nonfatal(df, preds)
     _log_predictions_nonfatal(request.instances, results, source="api_batch")
 
+    latency = time.perf_counter() - start
+    observe_latency_ms("predict_batch", latency * 1000.0)
     if _PROMETHEUS_AVAILABLE:
-        latency = time.perf_counter() - start
         PREDICTION_COUNTER.labels(endpoint="/predict/batch", result="batch").inc()
         PREDICTION_LATENCY.labels(endpoint="/predict/batch").observe(latency)
         BATCH_SIZE_HISTOGRAM.observe(len(request.instances))
@@ -1838,6 +1940,7 @@ def predict_batch(request: BatchPredictionRequest):
 @app.post("/telemetry/feedback", tags=["Monitoring"])
 def log_telemetry_feedback(body: TelemetryFeedbackRequest):
     """Score or update in-place a labeled student interaction in the live telemetry buffer."""
+    flush_pending_telemetry()
     try:
         model = get_model()
     except RuntimeError as exc:
@@ -1909,6 +2012,8 @@ def check_window_drift():
     """Evaluate 11-feature KS & model drift on the active window (e.g. >=5 manual rows)."""
     from src.monitoring import run_full_monitoring
 
+    flush_pending_telemetry()
+
     drift_dir = Path(os.environ.get("DRIFT_REPORTS_DIR", str(DRIFT_REPORTS_DIR)))
     retrain_doc = _get_latest_retrain_status(drift_dir)
     watermark = int(retrain_doc.get("watermark_rows", 0))
@@ -1951,21 +2056,33 @@ def check_window_drift():
 
 @app.post("/alerts/test", tags=["Monitoring"], dependencies=[Depends(require_admin_api_key)])
 def test_alert_webhook():
-    """Send a test notification to the configured Discord / webhook alert channel."""
+    """Send a test notification to every configured channel (Discord / webhook + email)."""
     return send_alert_webhook(
-        title="Test Alert — Student Performance MLOps",
-        message="Live alert paging webhook is connected and operational.",
+        title="Alert channel check",
+        message=(
+            "This is a test notification from the MLOps console. If you can read it, drift "
+            "and retraining alerts will reach this channel."
+        ),
         severity="info",
         fields={
-            "Active Model": _model_version,
+            "Active model": _model_version,
             "Storage": "postgres" if is_postgres_configured() else "local",
+            "Dedup cooldown": f"{int(get_alert_cooldown_seconds())}s",
         },
+        action="No action needed.",
     )
+
+
+@app.get("/alerts/status", tags=["Monitoring"])
+def alert_status():
+    """Show whether alerting is configured and which deduplicated alerts are currently active."""
+    return {"configured": is_alerts_configured(), "active": get_alert_state()}
 
 
 @app.get("/telemetry/summary", tags=["Monitoring"])
 def telemetry_summary():
     """Return live telemetry buffer counts, latest drift report, and retrain status."""
+    flush_pending_telemetry(timeout=2.0)
     drift_dir = Path(os.environ.get("DRIFT_REPORTS_DIR", str(DRIFT_REPORTS_DIR)))
     retrain_doc = _get_latest_retrain_status(drift_dir)
     watermark = int(retrain_doc.get("watermark_rows", 0))
@@ -2001,6 +2118,9 @@ def reset_telemetry_endpoint(
 ):
     """Clear the live telemetry buffer and drift/retrain status for a clean demo reset."""
     global _scored_total_count, _scored_intervention_count
+    # Let in-flight async writes land first so they cannot repopulate the wiped buffer
+    flush_pending_telemetry()
+    reset_alert_state()
     drift_dir = Path(os.environ.get("DRIFT_REPORTS_DIR", str(DRIFT_REPORTS_DIR)))
     out = reset_live_telemetry(drift_dir=drift_dir, include_students=include_students)
     _scored_total_count = 0
@@ -2107,6 +2227,7 @@ def simulate_telemetry(body: SimulateRequest):
         PREDICTION_LATENCY.labels(endpoint="/predict/batch").observe(time.perf_counter() - start)
         BATCH_SIZE_HISTOGRAM.observe(len(instances))
 
+    flush_pending_telemetry()
     retrain_doc = _get_latest_retrain_status(drift_dir)
     watermark = int(retrain_doc.get("watermark_rows", 0))
     stats = get_live_buffer_stats(watermark_rows=watermark)
@@ -2199,11 +2320,22 @@ def record_student_feature_outcome(student_id: str, body: StudentOutcomeRequest)
 
 
 @app.get("/assessment/items", tags=["Assessment"])
-def list_assessment_items(skill_name: Optional[str] = None):
-    """List calibrated Digital Literacy practice items (without leaking answers)."""
+def list_assessment_items(
+    skill_name: Optional[str] = None,
+    document_id: Optional[str] = None,
+):
+    """List calibrated Digital Literacy & uploaded-PDF practice items (without leaking answers)."""
     storage = get_storage()
     items = ensure_assessment_items_seeded(storage)
-    if skill_name:
+    if document_id:
+        doc_prefix = f"pdf:{document_id[:12]}"
+        items = [
+            it
+            for it in items
+            if it.get("skill_name") == doc_prefix
+            or (it.get("metadata") or {}).get("document_id") == document_id
+        ]
+    elif skill_name:
         items = [it for it in items if it.get("skill_name") == skill_name]
     return {
         "count": len(items),
@@ -2215,14 +2347,14 @@ def list_assessment_items(skill_name: Optional[str] = None):
 def start_assessment_item(body: AssessmentStartRequest):
     """Start a timed attempt session for a graded practice item."""
     storage = get_storage()
-    items = ensure_assessment_items_seeded(storage)
     if body.item_id:
-        item = storage.get_assessment_item(body.item_id)
+        item = get_cached_assessment_item(body.item_id, storage)
         if item is None:
             raise HTTPException(
                 status_code=404, detail=f"Assessment item '{body.item_id}' not found."
             )
     else:
+        items = ensure_assessment_items_seeded(storage)
         pool = [
             it for it in items if not body.skill_name or it.get("skill_name") == body.skill_name
         ]
@@ -2265,8 +2397,7 @@ def start_assessment_item(body: AssessmentStartRequest):
 def request_assessment_hint(body: AssessmentHintRequest):
     """Reveal a progressive conceptual hint (or bottom-out hint) and track hint usage."""
     storage = get_storage()
-    ensure_assessment_items_seeded(storage)
-    item = storage.get_assessment_item(body.item_id)
+    item = get_cached_assessment_item(body.item_id, storage)
     if item is None:
         raise HTTPException(status_code=404, detail=f"Assessment item '{body.item_id}' not found.")
     try:
@@ -2297,8 +2428,7 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
         raise HTTPException(status_code=503, detail=str(exc))
 
     storage = get_storage()
-    ensure_assessment_items_seeded(storage)
-    item = storage.get_assessment_item(body.item_id)
+    item = get_cached_assessment_item(body.item_id, storage)
     if item is None:
         raise HTTPException(status_code=404, detail=f"Assessment item '{body.item_id}' not found.")
 
@@ -2378,9 +2508,9 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
         df, preds, interaction_ids=[interaction_id], correct_values=[correct_int]
     )
 
-    # 5. Persist labeled interaction event (with student_id & item_id) + update Feature Store
+    # 5. Persist labeled interaction event (async on Postgres, sync on local CSV) + update FS
     try:
-        append_interactions(
+        _persist_interactions_bg_or_sync(
             [
                 {
                     **computed_dict,
@@ -2418,11 +2548,13 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
             correct=correct_int,
         )
 
+    latency = time.perf_counter() - start
+    observe_latency_ms("assessment_submit", latency * 1000.0)
     if _PROMETHEUS_AVAILABLE:
-        latency = time.perf_counter() - start
         PREDICTION_COUNTER.labels(endpoint="/predict", result=str(pred_res.prediction)).inc()
         PREDICTION_LATENCY.labels(endpoint="/predict").observe(latency)
-    _sync_drift_and_retrain_metrics()
+    if not is_postgres_configured():
+        _sync_drift_and_retrain_metrics()
 
     # 3-tier pedagogical policy for live practice (preserves raw model P(correct) & 0.50 contract):
     # - mastery: P >= 0.50
@@ -2453,6 +2585,7 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
         "interaction_id": interaction_id,
         "item_id": item["item_id"],
         "skill_name": item["skill_name"],
+        "document_id": (item.get("metadata") or {}).get("document_id"),
         "attempt_number": attempt_count,
         "is_correct": is_correct,
         "correct": correct_int,

@@ -9,10 +9,30 @@ automatically from live student interactions + the Online Feature Store.
 from __future__ import annotations
 
 import math
+import threading
+import time
 from typing import Any, Optional
 
 from src.features import ENGINEERED_FEATURES
 from src.storage import get_storage
+
+_items_cache_lock = threading.Lock()
+_items_cache_repo_id: Optional[int] = None
+_items_cache_ts: float = 0.0
+_items_cache_list: list[dict[str, Any]] = []
+_items_cache_by_id: dict[str, dict[str, Any]] = {}
+_ITEMS_CACHE_TTL_SECONDS = 45.0
+
+
+def invalidate_assessment_cache() -> None:
+    """Invalidate the in-memory assessment items cache after writes or resets."""
+    global _items_cache_repo_id, _items_cache_ts
+    with _items_cache_lock:
+        _items_cache_repo_id = None
+        _items_cache_ts = 0.0
+        _items_cache_list.clear()
+        _items_cache_by_id.clear()
+
 
 SKILL_DIFFICULTY_MAP: dict[str, float] = {
     "source_credibility": 0.66,
@@ -524,22 +544,83 @@ def seed_assessment_items(storage: Any = None) -> int:
 
 
 def ensure_assessment_items_seeded(storage: Any = None) -> list[dict[str, Any]]:
-    """Return all assessment items, auto-seeding the 18-item bank if empty."""
+    """Return all assessment items, auto-seeding the 18-item bank if empty (cached 45s)."""
+    global _items_cache_repo_id, _items_cache_ts, _items_cache_list, _items_cache_by_id
     repo = storage if storage is not None else get_storage()
+    now = time.monotonic()
+    with _items_cache_lock:
+        if (
+            _items_cache_repo_id == id(repo)
+            and _items_cache_list
+            and (now - _items_cache_ts) < _ITEMS_CACHE_TTL_SECONDS
+        ):
+            # Hand out copies so callers can never mutate the shared cache
+            return [dict(it) for it in _items_cache_list]
+
     existing = repo.list_assessment_items()
     if not existing:
         seed_assessment_items(repo)
         existing = repo.list_assessment_items()
-    return existing
+
+    with _items_cache_lock:
+        _items_cache_repo_id = id(repo)
+        _items_cache_ts = time.monotonic()
+        _items_cache_list = [dict(it) for it in existing]
+        _items_cache_by_id = {str(it["item_id"]): dict(it) for it in existing}
+    return [dict(it) for it in existing]
+
+
+def get_cached_assessment_item(item_id: str, storage: Any = None) -> Optional[dict[str, Any]]:
+    """Fetch an assessment item from the warm in-memory cache (0 DB round-trips)."""
+    repo = storage if storage is not None else get_storage()
+    ensure_assessment_items_seeded(repo)
+    with _items_cache_lock:
+        found = _items_cache_by_id.get(item_id)
+        if found is not None:
+            return dict(found)
+    item = repo.get_assessment_item(item_id)
+    if item is not None:
+        with _items_cache_lock:
+            _items_cache_by_id[str(item["item_id"])] = dict(item)
+    return item
+
+
+def is_pdf_item(item: dict[str, Any]) -> bool:
+    """True for quiz items auto-generated from an uploaded course PDF."""
+    meta = item.get("metadata") or {}
+    return bool(meta.get("generated_from_pdf")) or str(item.get("skill_name", "")).startswith(
+        "pdf:"
+    )
+
+
+def item_source_label(item: dict[str, Any]) -> str:
+    """Human-readable topic label (e.g. ``Phishing & cyber hygiene`` or ``notes.pdf``)."""
+    if is_pdf_item(item):
+        meta = item.get("metadata") or {}
+        return str(meta.get("source_filename") or "Uploaded course PDF")
+    skill = str(item.get("skill_name", "digital_literacy"))
+    return SKILL_LABELS.get(skill, skill.replace("_", " ").capitalize())
+
+
+SKILL_LABELS: dict[str, str] = {
+    "source_credibility": "Source credibility",
+    "digital_privacy": "Digital privacy",
+    "phishing_cyber_hygiene": "Phishing & cyber hygiene",
+    "search_strategies": "Search strategies",
+    "software_navigation": "Software navigation",
+}
 
 
 def sanitize_item_for_student(item: dict[str, Any]) -> dict[str, Any]:
     """Strip ``correct_answer`` and hidden hint bodies before sending an item to the student UI."""
     hints = list(item.get("hints") or [])
     has_bottom = bool(item.get("bottom_hint_text"))
+    meta = item.get("metadata") or {}
     return {
         "item_id": item["item_id"],
         "skill_name": item["skill_name"],
+        "source_label": item_source_label(item),
+        "document_id": meta.get("document_id") if is_pdf_item(item) else None,
         "prompt": item["prompt"],
         "options": list(item.get("options") or []),
         "hint_total": len(hints) + (1 if has_bottom else 0),
@@ -620,16 +701,23 @@ def build_socratic_intervention_prompt(
     """Build a safe Socratic tutor prompt referencing the student's item without leaking answers."""
     if is_correct and not needs_intervention:
         return None
-    skill_label = str(item.get("skill_name", "digital_literacy")).replace("_", " ")
-    prompt_excerpt = str(item.get("prompt", "")).strip()
+    if is_pdf_item(item):
+        topic = f"a practice question from my course reading '{item_source_label(item)}'"
+    else:
+        topic = f"a {item_source_label(item).lower()} practice question"
+    prompt_excerpt = " ".join(str(item.get("prompt", "")).split())
     if is_correct:
         return (
-            f"I just answered a {skill_label} practice question correctly, but the model noticed "
-            f"I needed several hints or attempts. Question: '{prompt_excerpt}'. "
-            "Can you help me check my reasoning Socratically so I truly master the concept?"
+            f"I got {topic} right, but only after extra hints or attempts.\n"
+            f"Question: \"{prompt_excerpt}\"\n"
+            "Help me check my reasoning so I can get the next one right on the first try. "
+            "Ask me to explain why my choice works, then give me a quick transfer question."
         )
+    chosen = " ".join(str(selected_answer or "").split()) or "(no option recorded)"
     return (
-        f"I'm working on a {skill_label} practice question and got it wrong. "
-        f"Question: '{prompt_excerpt}'. I chose '{selected_answer}'. "
-        "Please don't give me the direct answer — guide me Socratically to see what I missed."
+        f"I answered {topic} incorrectly.\n"
+        f"Question: \"{prompt_excerpt}\"\n"
+        f"I chose: \"{chosen}\"\n"
+        "Don't tell me the correct option. Help me find the flaw in my reasoning "
+        "one step at a time, starting with the key idea I might have missed."
     )

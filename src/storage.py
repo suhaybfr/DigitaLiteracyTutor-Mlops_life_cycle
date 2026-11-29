@@ -440,6 +440,12 @@ class LocalStorageBackend:
             doc = self._read_fs_doc()
             doc["assessment_items"][item_id] = record
             self._write_fs_doc(doc)
+        try:
+            from src.assessment import invalidate_assessment_cache
+
+            invalidate_assessment_cache()
+        except Exception:
+            pass
         return dict(record)
 
     def get_assessment_item(self, item_id: str) -> Optional[dict[str, Any]]:
@@ -456,12 +462,179 @@ class LocalStorageBackend:
             items = [it for it in items if it.get("skill_name") == skill_name]
         return sorted(items, key=lambda it: str(it.get("item_id", "")))
 
+    def delete_assessment_items_by_doc(self, document_id: Optional[str] = None) -> int:
+        prefix = f"pdf_{document_id[:12]}_" if document_id else "pdf_"
+        with self._lock:
+            doc = self._read_fs_doc()
+            items = doc["assessment_items"]
+            to_remove = [
+                iid
+                for iid, it in items.items()
+                if str(iid).startswith(prefix)
+                or (
+                    document_id
+                    and (it.get("metadata") or {}).get("document_id") == document_id
+                )
+            ]
+            for iid in to_remove:
+                items.pop(iid, None)
+            if to_remove:
+                self._write_fs_doc(doc)
+        try:
+            from src.assessment import invalidate_assessment_cache
+
+            invalidate_assessment_cache()
+        except Exception:
+            pass
+        return len(to_remove)
+
     def health_check(self) -> dict[str, Any]:
         return {
             "backend": self.backend_name,
             "connected": True,
             "buffer_path": str(self.buffer_path),
         }
+
+
+# ---------------------------------------------------------------------------
+# Thread-safe persistent psycopg connection pool (eliminates ~2.1s TLS handshake)
+# ---------------------------------------------------------------------------
+
+_pg_pools_lock = threading.Lock()
+# Each bucket holds ``(connection, last_checkin_monotonic)`` tuples (LIFO = warmest first).
+_pg_pools: dict[str, list[tuple[Any, float]]] = {}
+_PG_POOL_MAX = 8
+# Supabase's pooler / NAT gateways silently drop idle TCP sessions. Connections idle longer
+# than the ping threshold get a cheap liveness probe; beyond the max idle age they are
+# discarded outright instead of failing the first query of the next request.
+_PG_PING_AFTER_IDLE_SECONDS = 30.0
+_PG_MAX_IDLE_SECONDS = 300.0
+
+
+def _pg_conn_unusable(conn: Any) -> bool:
+    return bool(getattr(conn, "closed", True) or getattr(conn, "broken", False))
+
+
+def _close_quietly(conn: Any) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _pg_conn_alive(conn: Any) -> bool:
+    """Round-trip ``SELECT 1`` on a long-idle connection, leaving it idle (no open txn)."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        conn.rollback()
+        return True
+    except Exception:
+        return False
+
+
+def _checkout_pg_conn(dsn: str) -> Any:
+    import time
+
+    import psycopg
+
+    now = time.monotonic()
+    while True:
+        with _pg_pools_lock:
+            bucket = _pg_pools.setdefault(dsn, [])
+            if not bucket:
+                break
+            cand, last_used = bucket.pop()
+        idle = now - last_used
+        if _pg_conn_unusable(cand) or idle > _PG_MAX_IDLE_SECONDS:
+            _close_quietly(cand)
+            continue
+        if idle > _PG_PING_AFTER_IDLE_SECONDS and not _pg_conn_alive(cand):
+            _close_quietly(cand)
+            continue
+        return cand
+    # prepare_threshold=None keeps compatibility with Supabase's PgBouncer transaction pooler
+    return psycopg.connect(dsn, prepare_threshold=None)
+
+
+def _checkin_pg_conn(dsn: str, conn: Any) -> None:
+    import time
+
+    if _pg_conn_unusable(conn):
+        return
+    with _pg_pools_lock:
+        bucket = _pg_pools.setdefault(dsn, [])
+        if len(bucket) < _PG_POOL_MAX:
+            bucket.append((conn, time.monotonic()))
+            return
+    _close_quietly(conn)
+
+
+def close_all_pg_pools() -> None:
+    with _pg_pools_lock:
+        all_conns = [c for bucket in _pg_pools.values() for c, _ in bucket]
+        _pg_pools.clear()
+    for c in all_conns:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+class _PooledPgConnectionContext:
+    """Context manager that borrows a warm psycopg connection and records DB latency."""
+
+    def __init__(self, dsn: str) -> None:
+        self.dsn = dsn
+        self.conn: Any = None
+        self._t0: float = 0.0
+
+    def __enter__(self) -> Any:
+        import time
+
+        self._t0 = time.perf_counter()
+        self.conn = _checkout_pg_conn(self.dsn)
+        return self.conn
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        import time
+
+        elapsed_ms = (time.perf_counter() - self._t0) * 1000.0
+        try:
+            from src.latency_tracker import observe_latency_ms
+
+            observe_latency_ms("db_query", elapsed_ms)
+        except Exception:
+            pass
+
+        conn, self.conn = self.conn, None
+        if conn is None:
+            return False
+        try:
+            # Never return a connection with an open or failed transaction to the pool:
+            # roll back on error (or an aborted txn), commit any un-committed success work.
+            status = int(getattr(getattr(conn, "info", None), "transaction_status", 0) or 0)
+            if exc_type is not None or status == 3:  # 3 = TransactionStatus.INERROR
+                if not _pg_conn_unusable(conn):
+                    conn.rollback()
+            elif status != 0:  # 0 = TransactionStatus.IDLE
+                conn.commit()
+        except Exception:
+            _close_quietly(conn)
+            return False
+        _checkin_pg_conn(self.dsn, conn)
+        return False
+
+
+def _pdf_item_like_pattern(document_id: Optional[str]) -> str:
+    """SQL ``LIKE`` pattern for generated PDF quiz item ids (``_`` escaped, not a wildcard)."""
+    prefix = f"pdf_{document_id[:12]}_" if document_id else "pdf_"
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def pooled_pg_connection(dsn: str) -> _PooledPgConnectionContext:
+    return _PooledPgConnectionContext(dsn)
 
 
 # ---------------------------------------------------------------------------
@@ -482,10 +655,7 @@ class PostgresStorageBackend:
             self.ensure_schema()
 
     def _connect(self):
-        import psycopg
-
-        # prepare_threshold=None ensures compatibility with Supabase PgBouncer transaction pooler
-        return psycopg.connect(self.dsn, prepare_threshold=None)
+        return pooled_pg_connection(self.dsn)
 
     def ensure_schema(self) -> None:
         if self._schema_ready:
@@ -917,6 +1087,12 @@ class PostgresStorageBackend:
                     ),
                 )
             conn.commit()
+        try:
+            from src.assessment import invalidate_assessment_cache
+
+            invalidate_assessment_cache()
+        except Exception:
+            pass
         return record
 
     def get_assessment_item(self, item_id: str) -> Optional[dict[str, Any]]:
@@ -965,6 +1141,33 @@ class PostgresStorageBackend:
                     )
                 rows = cur.fetchall()
         return [self._row_to_item(r) for r in rows]
+
+    def delete_assessment_items_by_doc(self, document_id: Optional[str] = None) -> int:
+        self.ensure_schema()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if document_id:
+                    cur.execute(
+                        """
+                        DELETE FROM assessment_items
+                        WHERE item_id LIKE %s ESCAPE '\\' OR metadata->>'document_id' = %s
+                        """,
+                        (_pdf_item_like_pattern(document_id), document_id),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM assessment_items WHERE item_id LIKE %s ESCAPE '\\'",
+                        (_pdf_item_like_pattern(None),),
+                    )
+                removed = cur.rowcount or 0
+            conn.commit()
+        try:
+            from src.assessment import invalidate_assessment_cache
+
+            invalidate_assessment_cache()
+        except Exception:
+            pass
+        return int(removed)
 
     @staticmethod
     def _row_to_item(row: tuple[Any, ...]) -> dict[str, Any]:
@@ -1108,8 +1311,15 @@ def get_storage() -> LocalStorageBackend | PostgresStorageBackend:
 
 
 def reset_storage() -> None:
-    """Clear the cached storage backend singleton (used by tests)."""
+    """Clear the cached storage backend singleton and warm PG pools (used by tests)."""
     global _storage_instance, _storage_cache_key
     with _storage_lock:
         _storage_instance = None
         _storage_cache_key = None
+    close_all_pg_pools()
+    try:
+        from src.assessment import invalidate_assessment_cache
+
+        invalidate_assessment_cache()
+    except Exception:
+        pass

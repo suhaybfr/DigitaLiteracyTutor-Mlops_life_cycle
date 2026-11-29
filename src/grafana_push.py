@@ -163,8 +163,20 @@ def start_grafana_metrics_pusher(
     def _loop() -> None:
         # Short initial delay so startup finishes loading model & gauges cleanly
         time.sleep(3)
+        last_ok: Optional[bool] = None
         while True:
-            push_prometheus_registry_to_grafana_otlp(registry, pre_sync=pre_sync)
+            try:
+                res = push_prometheus_registry_to_grafana_otlp(registry, pre_sync=pre_sync)
+            except Exception as exc:  # never let the pusher thread die
+                res = {"pushed": False, "error": f"{type(exc).__name__}: {exc}"}
+            ok = bool(res.get("pushed"))
+            # Log only on state transitions (first push, failure, recovery) to avoid log spam
+            if ok != last_ok:
+                if ok:
+                    print(f"[GrafanaPush] OK: pushed {res.get('metrics')} metrics", flush=True)
+                else:
+                    print(f"[GrafanaPush] WARN: push failing: {res.get('error')}", flush=True)
+                last_ok = ok
             time.sleep(interval)
 
     thread = threading.Thread(target=_loop, name="grafana-otlp-pusher", daemon=True)
