@@ -118,7 +118,7 @@ def _alert_links() -> Dict[str, str]:
             f"{os.environ['CONTAINER_APP_ENV_DNS_SUFFIX']}"
         )
     if api_base:
-        links["Drift & retraining console"] = f"{api_base}/tutor/"
+        links["MLOps console"] = f"{api_base}/console/"
     return links
 
 

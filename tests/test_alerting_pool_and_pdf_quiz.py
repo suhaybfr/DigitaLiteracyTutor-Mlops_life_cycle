@@ -116,7 +116,7 @@ def test_discord_payload_has_action_links_footer_and_limits(monkeypatch: pytest.
     assert len(embed["title"]) <= 256 and embed["title"].startswith("[WARNING] ")
     assert "**Next step:** Do the thing." in embed["description"]
     assert "(https://example.grafana.net/d/dash1)" in embed["description"]
-    assert "(https://api.example.com/tutor/)" in embed["description"]
+    assert "(https://api.example.com/console/)" in embed["description"]
     assert embed["fields"][0]["value"] == "—"
     assert len(embed["fields"][1]["value"]) <= 1024
     assert embed["footer"]["text"].startswith("student-performance-api")
