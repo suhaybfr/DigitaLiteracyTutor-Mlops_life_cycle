@@ -54,6 +54,8 @@ FEATURE_SHARE_ALARM = 0.30
 TOOL_LABELS = {
     "ours": "Ours: KS/χ² + model-weighted",
     "ours_unweighted": "Ours, unweighted (30% of features)",
+    "ours_pred": "Ours + prediction drift",
+    "ours_pred_harmful": "Ours + prediction drift (more interventions only)",
     "evidently": "Evidently DataDriftPreset (defaults)",
     "psi": "PSI ≥ 0.2",
     "wasserstein": "Wasserstein (normed) ≥ 0.1",
@@ -63,6 +65,8 @@ TOOL_LABELS = {
 TOOL_COLORS = {
     "ours": "#257de0",
     "ours_unweighted": "#f47230",
+    "ours_pred": "#6a4ce2",
+    "ours_pred_harmful": "#ec4647",
     "evidently": "#00b894",
     "psi": "#f2a600",
     "wasserstein": "#ee7fac",
@@ -114,8 +118,19 @@ def _share_alarm(ref_df: pd.DataFrame, cur_df: pd.DataFrame, fn: Callable, thr: 
     return drifted / len(FEATURES) >= FEATURE_SHARE_ALARM
 
 
-def make_detectors(weights: dict[str, float]) -> dict[str, Optional[Callable]]:
+def make_detectors(
+    weights: dict[str, float], model: Any = None
+) -> dict[str, Optional[Callable]]:
+    from src.drift_explain import model_scores, prediction_drift_test
     from src.monitoring import _load_evidently_components, _scipy_drift_report
+
+    score_cache: dict[int, np.ndarray] = {}
+
+    def _pred_drift(ref_df, cur_df):
+        key = id(ref_df)
+        if key not in score_cache:
+            score_cache[key] = model_scores(model, ref_df, FEATURES)
+        return prediction_drift_test(score_cache[key], model_scores(model, cur_df, FEATURES))
 
     def ours(ref_df, cur_df):
         rep, _ = _scipy_drift_report(ref_df, cur_df, FEATURES, weights)
@@ -125,9 +140,20 @@ def make_detectors(weights: dict[str, float]) -> dict[str, Optional[Callable]]:
         rep, _ = _scipy_drift_report(ref_df, cur_df, FEATURES, weights)
         return rep["metrics"][0]["result"]["share_of_drifted_columns"] >= FEATURE_SHARE_ALARM
 
+    def ours_pred(ref_df, cur_df):
+        return ours(ref_df, cur_df) or _pred_drift(ref_df, cur_df)["drifted"]
+
+    def ours_pred_harmful(ref_df, cur_df):
+        pd_res = _pred_drift(ref_df, cur_df)
+        return ours(ref_df, cur_df) or (
+            pd_res["drifted"] and pd_res["direction"] == "more_interventions"
+        )
+
     detectors: dict[str, Optional[Callable]] = {
         "ours": ours,
         "ours_unweighted": ours_unweighted,
+        "ours_pred": ours_pred if model is not None else None,
+        "ours_pred_harmful": ours_pred_harmful if model is not None else None,
         "evidently": None,
         "psi": lambda a, b: _share_alarm(a, b, psi, 0.2),
         "wasserstein": lambda a, b: _share_alarm(a, b, wasserstein_normed, 0.1),
@@ -185,9 +211,11 @@ def quiz_session(struggle: bool, n: int = 30, seed: int = 1) -> pd.DataFrame:
             ms_first_response=rt * 1000,
         )
         ok = int(rng.random() < (0.35 if struggle else 0.85))
-        f[TARGET_COL] = ok
+        # Training label definition: correct on the first attempt without any hint
+        label = int(ok and att == 1 and hu == 0)
+        f[TARGET_COL] = label
         rows.append(f)
-        correct += ok
+        correct += label
         total += 1
     return pd.DataFrame(rows)
 
@@ -475,7 +503,7 @@ def main() -> int:
     ref = train.sample(2000, random_state=42)
     model = joblib.load(ROOT / "models" / "baseline_model.pkl")
     weights = model_importance_weights(FEATURES)
-    detectors = make_detectors(weights)
+    detectors = make_detectors(weights, model)
     ev_ok = detectors["evidently"] is not None
     print(f"Evidently available: {ev_ok}")
 
