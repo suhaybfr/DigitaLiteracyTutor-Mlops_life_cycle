@@ -81,6 +81,8 @@ code { font-size: 12.5px; background: var(--subtle); padding: 1px 5px; border-ra
 .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
 
 /* Buttons */
+a.btn { display: inline-block; text-decoration: none; color: var(--ink); }
+a.btn.btn-solid { color: #fff; }
 .btn { border-radius: 7px; padding: 8px 14px; font-size: 13.5px; font-weight: 500; border: 1px solid var(--border-strong); background: var(--surface); }
 .btn-solid { background: var(--ink); color: #fff; border-color: var(--ink); }
 .btn-solid:hover:enabled { background: #27272a; }
@@ -203,6 +205,7 @@ code { font-size: 12.5px; background: var(--subtle); padding: 1px 5px; border-ra
 .feat-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
 .feat-name { font-weight: 600; font-size: 13.5px; }
 .feat-code { font-size: 11px; color: var(--muted); }
+.feat-weight { font-size: 11.5px; color: var(--ink-2); margin-top: 2px; }
 .feat p { font-size: 13px; min-height: 38px; }
 .feat-cmp { font-size: 12.5px; color: var(--ink-2); display: flex; gap: 8px; align-items: baseline; }
 .feat-cmp strong { font-size: 15px; color: var(--ink); }

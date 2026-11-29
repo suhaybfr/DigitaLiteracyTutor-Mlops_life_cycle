@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MLOps Console · Digital Literacy Assistant</title>
-  <link rel="stylesheet" href="/console/assets/console.css?v=3">
-  <script defer src="/console/assets/charts.js?v=3"></script>
-  <script defer src="/console/assets/console.js?v=3"></script>
+  <link rel="stylesheet" href="/console/assets/console.css?v=5">
+  <script defer src="/console/assets/charts.js?v=4"></script>
+  <script defer src="/console/assets/console.js?v=5"></script>
 </head>
 <body>
   <header class="topbar">
@@ -153,7 +153,7 @@
         </div>
         <div class="kpis">
           <div class="kpi"><span>Live rows (window / total)</span><strong id="k-rows">0 / 0</strong></div>
-          <div class="kpi"><span>Features drifted</span><strong id="k-drift">0 / 11</strong></div>
+          <div class="kpi"><span>Model-weighted drift (alarm at 30%)</span><strong id="k-drift">0%</strong><small id="k-drift-sub">0 / 11 features</small></div>
           <div class="kpi"><span>Model accuracy on live data</span><strong id="k-acc">Not measured</strong></div>
           <div class="kpi"><span>Retrains run</span><strong id="k-retrains">0</strong></div>
         </div>
@@ -180,12 +180,19 @@
           <details class="table-toggle">
             <summary>How is drift measured?</summary>
             <ul class="method">
-              <li><strong>Per feature:</strong> a two-sample Kolmogorov–Smirnov test compares live values with training values. The KS statistic goes from 0 (identical) to 1 (no overlap).</li>
-              <li><strong>Drifted feature:</strong> the difference is statistically real (p &lt; 0.05) <em>and</em> large enough to matter (KS ≥ 0.10, the red tick).</li>
-              <li><strong>Input drift:</strong> 30% or more of the 11 features drifted.</li>
-              <li><strong>Performance drift:</strong> F1 or struggling-student recall drops 5% or more on labelled live attempts.</li>
+              <li><strong>Reference:</strong> 2,000 real training rows (after a promotion, the adapted reference). <strong>Live:</strong> every row since the last promotion.</li>
+              <li><strong>Per feature, the right test for the data type:</strong> Kolmogorov–Smirnov for continuous features (effect = KS statistic, 0 = identical, 1 = no overlap) and chi-square for 0/1 flags such as final-hint reveals (effect = change in the share of 1s). KS is unreliable on 0/1 data.</li>
+              <li><strong>Drifted feature:</strong> the change is statistically real (p &lt; 0.05) <em>and</em> large enough to matter (effect ≥ 0.10, the red tick).</li>
+              <li><strong>Input drift alarm:</strong> drifted features are weighted by how much the serving model relies on them. The alarm fires when they carry 30% or more of the model's decision weight. Shifts in features the model barely uses, like practice count, cannot raise it alone.</li>
+              <li><strong>Performance drift:</strong> F1 or struggling-student recall drops 5 points or more on labelled live attempts.</li>
+              <li><strong>Fewer than 30 live rows:</strong> the verdict is flagged as indicative, because the tests have little power at that size.</li>
+              <li><strong>Why this engine:</strong> it was benchmarked against Evidently, PSI, Wasserstein and Jensen-Shannon. See the <code>drift_tool_comparison</code> run in DagsHub.</li>
             </ul>
           </details>
+          <div class="actions">
+            <a class="btn btn-outline" href="https://dagshub.com/suhaybfr/ML-ops/experiments" target="_blank" rel="noopener">Drift runs &amp; tool comparison in DagsHub ↗</a>
+            <span class="muted-sm">Every drift check is logged to the <code>student_performance_monitoring</code> experiment with a per-feature distribution chart.</span>
+          </div>
         </div>
       </section>
 

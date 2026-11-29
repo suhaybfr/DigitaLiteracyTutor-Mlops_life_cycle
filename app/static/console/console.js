@@ -342,7 +342,10 @@ function renderDrift(s) {
   el("drift-to-retrain").hidden = !["input_drift", "performance_drift"].includes(n.status);
   el("drift-meta").textContent = drift.timestamp ? "Checked " + new Date(drift.timestamp).toLocaleTimeString() : "";
   el("k-rows").textContent = (s.window_interactions_count || 0) + " / " + (s.live_interactions_count || 0);
-  el("k-drift").textContent = (drift.drifted_features_count || 0) + " / " + (drift.total_features_checked || 11);
+  const weighted = drift.weighted_drift_share ?? drift.drift_share ?? 0;
+  el("k-drift").textContent = Math.round(weighted * 100) + "%";
+  el("k-drift-sub").textContent = (drift.drifted_features_count || 0) + " / " + (drift.total_features_checked || 11) +
+    " features" + (drift.low_sample ? " · only " + drift.n_current + " rows" : "");
   const md = drift.model_drift;
   el("k-acc").textContent = md ? (md.model_drift_detected ? "Dropped" : "Holding") : "Not measured";
   el("k-retrains").textContent = String(s.retrain?.retrain_runs_total || 0);
@@ -368,6 +371,7 @@ function featureCard(key, d) {
   const head = make("div", null, "feat-head");
   const names = make("div");
   names.append(make("div", d.name || state.featureMeta[key]?.label || key, "feat-name"), make("code", key, "feat-code"));
+  if (d.weight !== undefined) names.append(make("div", "Model relies on it: " + (d.weight * 100).toFixed(1) + "%", "feat-weight"));
   const tag = make("span", d.drifted ? "Drifted" : meaningful ? "Shifted" : "Stable", "status-tag " + (d.drifted ? "bad" : meaningful ? "warn" : "good"));
   head.append(names, tag);
   card.append(head, make("p", d.explanation || ""));
@@ -402,7 +406,8 @@ function featureCard(key, d) {
   card.append(meter);
   const foot = make("div", null, "feat-foot");
   const p = d.p_value === undefined ? "—" : d.p_value < 0.001 ? "< 0.001" : Number(d.p_value).toFixed(3);
-  foot.append(make("span", "KS " + ks.toFixed(2) + (d.strength ? " (" + d.strength + ")" : "") + " · p " + p));
+  const testName = d.test === "chi2" ? "χ² effect " : "KS ";
+  foot.append(make("span", testName + ks.toFixed(2) + (d.strength ? " (" + d.strength + ")" : "") + " · p " + p));
   foot.append(make("span", IMPACT[d.impact] || "", meaningful && d.impact !== "neutral" ? "impact" : ""));
   card.append(foot);
   return card;
