@@ -87,7 +87,7 @@ function lock(value) {
     // Buttons disabled for a reason (answered option, exhausted hints) stay disabled
     button.disabled = value || button.dataset.sticky === "1";
   }
-  el("question").readOnly = value;
+  el("question").readOnly = value || (typeof chatBusy !== "undefined" && chatBusy);
 }
 
 function setSticky(button, disabled) {
@@ -260,10 +260,31 @@ function showSources(item, sources) {
   });
 }
 
+let chatBusy = false;
+
+function setChatBusy(value) {
+  chatBusy = value;
+  const sendBtn = el("ask").querySelector("button[type=submit]");
+  if (sendBtn) setSticky(sendBtn, value);
+  el("question").readOnly = value;
+}
+
+function currentQuizQuestion() {
+  // Only the question text is shared with the tutor; answers never leave the server.
+  return typeof lpQuizState !== "undefined" && lpQuizState === "active" && lpCurrentItem
+    ? lpCurrentItem.prompt
+    : null;
+}
+
 async function askTutorQuestion(questionText) {
   el("welcome").hidden = true;
   const sent = message("user", questionText);
-  el("ask-status").textContent = "Retrieving context and generating response…";
+  const thinking = message("assistant", "Thinking…");
+  thinking.classList.add("pending");
+  thinking.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  setChatBusy(true);
+  el("ask-status").textContent = "";
+  const quizQuestion = currentQuizQuestion();
   try {
     const reply = await apiFetch("/tutor/ask", {
       method: "POST",
@@ -272,18 +293,25 @@ async function askTutorQuestion(questionText) {
         question: questionText,
         document_id: active.id || null,
         history: turns.slice(-3),
-        student_context: latestTelemetryContext,
+        student_context: quizQuestion
+          ? { ...(latestTelemetryContext || {}), current_question: quizQuestion }
+          : latestTelemetryContext,
       }),
     });
-    showSources(message("assistant", reply.answer), reply.sources);
+    thinking.remove();
+    const answerEl = message("assistant", reply.answer);
+    showSources(answerEl, reply.sources);
+    answerEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
     turns.push({ question: questionText, answer: reply.answer.slice(0, 4000) });
     el("question").value = "";
-    el("ask-status").textContent = "";
     el("reset").hidden = false;
   } catch (error) {
+    thinking.remove();
     sent.remove();
     el("welcome").hidden = turns.length > 0;
     el("ask-status").textContent = error.message;
+  } finally {
+    setChatBusy(false);
   }
 }
 
@@ -333,14 +361,9 @@ el("file").onchange = async () => {
 el("ask").onsubmit = async event => {
   event.preventDefault();
   const question = el("question").value.trim();
-  if (busy || !question) return;
-  lock(true);
-  try {
-    await askTutorQuestion(question);
-  } finally {
-    lock(false);
-    el("question").focus();
-  }
+  if (chatBusy || !question) return;
+  await askTutorQuestion(question);
+  el("question").focus();
 };
 
 el("question").onkeydown = event => {
@@ -452,18 +475,10 @@ function setLpBanner(tone, title, detail, prob = null, manualTutorPrompt = null)
   const askBtn = el("lp-ask-tutor-btn");
   if (askBtn) {
     askBtn.hidden = !manualTutorPrompt;
-    askBtn.onclick = async () => {
-      if (busy || !manualTutorPrompt) return;
+    askBtn.onclick = () => {
+      if (chatBusy || !manualTutorPrompt) return;
       askBtn.hidden = true;
-      lock(true);
-      try {
-        el("welcome").hidden = true;
-        const conv = el("conversation");
-        await askTutorQuestion(manualTutorPrompt);
-        if (conv) conv.scrollTop = conv.scrollHeight;
-      } finally {
-        lock(false);
-      }
+      askTutorQuestion(manualTutorPrompt);
     };
   }
 }
@@ -843,11 +858,10 @@ if (el("lp-submit-btn")) {
             const conv = el("conversation");
             if (conv) conv.scrollTop = conv.scrollHeight;
             alertEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-            tasks.push(
-              askTutorQuestion(res.suggested_tutor_prompt).then(() => {
-                if (conv) conv.scrollTop = conv.scrollHeight;
-              })
-            );
+            // Fire-and-forget: the student can retry or take a hint while the tutor thinks
+            askTutorQuestion(res.suggested_tutor_prompt).then(() => {
+              if (conv) conv.scrollTop = conv.scrollHeight;
+            });
           }
           await Promise.all(tasks);
         } else {

@@ -357,3 +357,24 @@ def test_pdf_upload_frames_quiz_counts_survive_reload_and_delete_cleans_up(
     deleted = tutor_client.delete(f"/tutor/documents/{book['id']}").json()
     assert deleted["removed_quiz_items"] == 4
     assert get_storage().list_assessment_items(skill_name=skill) == []
+
+
+def test_internal_prompt_labels_are_stripped_and_quiz_question_reaches_prompt(
+    tutor_client, fake_llm
+):
+    from app.tutor import _strip_internal_labels
+
+    leaked = "I can't give the answer [Rule 1]. Let's go step by step [INSTRUCTIONAL PLAN]. See [1]."
+    assert _strip_internal_labels(leaked) == "I can't give the answer. Let's go step by step. See [1]."
+
+    fake_llm.reply = "Think about where the link really points [Rule 3]. What could you check? [1]"
+    res = tutor_client.post("/tutor/ask", json={
+        "question": "give me the answer to the q pls",
+        "student_context": {"skill_name": "phishing_cyber_hygiene",
+                            "current_question": "What quick check reveals a link's real URL?"},
+    })
+    assert res.status_code == 200, res.text
+    assert "[Rule" not in res.json()["answer"]
+    prompt = fake_llm.calls[-1][-1].content
+    assert "CURRENT QUIZ QUESTION" in prompt and "real URL" in prompt
+    assert "Never mention or label them" in fake_llm.calls[-1][0].content

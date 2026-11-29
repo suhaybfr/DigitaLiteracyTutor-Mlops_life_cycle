@@ -1523,3 +1523,15 @@ blockquote {
     grid-template-columns: 1fr;
   }
 }
+
+/* Tutor reply placeholder while Gemini answers (the quiz stays usable meanwhile) */
+.message.pending p {
+  color: var(--ink-secondary);
+  font-style: italic;
+  animation: pending-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes pending-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
