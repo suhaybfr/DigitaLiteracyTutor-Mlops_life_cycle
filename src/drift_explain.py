@@ -301,6 +301,21 @@ def _histograms(ref: np.ndarray, cur: np.ndarray) -> dict[str, Any]:
     }
 
 
+TREND_BINS = 40
+
+
+def _trend(ref: np.ndarray, cur: np.ndarray) -> dict[str, Any]:
+    """Live values in arrival order, binned: mean ± std per bin vs the reference mean ± std."""
+    n_bins = int(min(TREND_BINS, len(cur)))
+    chunks = np.array_split(cur, n_bins) if n_bins else []
+    return {
+        "ref_mean": round(float(np.mean(ref)), 4),
+        "ref_std": round(float(np.std(ref)), 4),
+        "cur_mean": [round(float(np.mean(c)), 4) for c in chunks],
+        "cur_std": [round(float(np.std(c)), 4) for c in chunks],
+    }
+
+
 def explain_feature(
     feature: str,
     ref_series: pd.Series,
@@ -368,6 +383,9 @@ def explain_feature(
         "explanation": sentence,
         "impact": impact,
         "histogram": _histograms(ref, cur),
+        "trend": _trend(ref, cur),
+        "ref_std": round(float(np.std(ref)), 4),
+        "cur_std": round(float(np.std(cur)), 4),
         "n_reference": int(len(ref)),
         "n_live": int(len(cur)),
     }

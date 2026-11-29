@@ -20,7 +20,7 @@ import os
 import threading
 from pathlib import Path
 import sys
-from typing import Optional
+from typing import Any, Optional
 
 if not __package__:
     _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -741,6 +741,25 @@ def drift_mlflow_logging_enabled() -> bool:
     )
 
 
+def _log_drift_report_charts(client: Any, run_id: str, summary: dict) -> None:
+    """Dark report page + per-feature distribution / trend charts (best effort)."""
+    try:
+        from src.drift_charts import distribution_svg, render_drift_report_html, trend_svg
+
+        page = render_drift_report_html(summary)
+        if page:
+            client.log_text(run_id, page, "drift/drift_report.html")
+        for feat, d in (summary.get("feature_details") or {}).items():
+            dist = distribution_svg(feat, d, "perc")
+            if dist:
+                client.log_text(run_id, dist, f"drift/distributions/{feat}.svg")
+            trend = trend_svg(feat, d)
+            if trend:
+                client.log_text(run_id, trend, f"drift/trends/{feat}.svg")
+    except Exception as exc:
+        print(f"[Monitoring] Drift report charts skipped: {exc}")
+
+
 def log_drift_check_to_mlflow(summary: dict, background: bool = True) -> Optional[threading.Thread]:
     """Record a drift check as an MLflow run in ``student_performance_monitoring``.
 
@@ -814,6 +833,7 @@ def log_drift_check_to_mlflow(summary: dict, background: bool = True) -> Optiona
             svg = render_drift_svg(summary)
             if svg:
                 client.log_text(rid, svg, "drift/feature_distributions.svg")
+            _log_drift_report_charts(client, rid, summary)
             for key in ("html_path", "json_path"):
                 path = summary.get(key)
                 if path and os.path.exists(path):

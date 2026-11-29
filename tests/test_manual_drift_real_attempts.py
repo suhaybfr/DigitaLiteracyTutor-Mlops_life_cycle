@@ -183,6 +183,9 @@ def test_c7_snapshot_and_dagshub_run_metadata(client, monkeypatch):
     assert logged["metrics"]["real_attempts"] == 16
     assert logged["metrics"]["excluded_non_real_rows"] == 280
     assert "drift/feature_distributions.svg" in logged["texts"]
+    assert "drift/drift_report.html" in logged["texts"]
+    assert "drift/distributions/attempt_count.svg" in logged["texts"]
+    assert "drift/trends/attempt_count.svg" in logged["texts"]
     assert logged.get("finished") is True
 
 
