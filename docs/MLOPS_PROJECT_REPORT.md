@@ -250,6 +250,8 @@ flowchart LR
 
 ## 6. Operational Runbook (Quick Reference)
 
+- **Full end-to-end test (every platform, step by step):** see [`docs/END_TO_END_TEST_GUIDE.md`](END_TO_END_TEST_GUIDE.md).
+
 - **Wake / Sleep Azure API:** Configured with `minReplicas: 0` (auto-sleeps after ~5 min idle at \$0/hr). To hard-stop or start manually, use Azure Portal → `mlops-platform-rg` → `student-performance-api` → **Stop / Start** (or `az containerapp stop/start`).
 - **Pre-Demo Warmup (zero cold start):**
   ```bash
