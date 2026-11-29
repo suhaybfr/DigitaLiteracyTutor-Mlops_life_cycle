@@ -308,8 +308,10 @@ def test_upload_retry_after_embedding_failure_is_hard_500(tutor_client, monkeypa
 def test_tutor_ui_assets_and_closed_loop_elements(tutor_client):
     html = tutor_client.get("/tutor/").text
     assert "Study room" in html
-    assert "Model Explainability" in html
-    assert "Drift &amp; Retraining" in html
+    assert "Practice &amp; Tutor" in html and "Course Library" in html
+    # Operator tooling lives in the separate MLOps Console, not in the student app
+    assert "Drift &amp; Retraining" not in html and "Manual Inspector" not in html
+    assert 'href="/console/"' in html
     assert tutor_client.get("/tutor/assets/study.css").status_code == 200
     assert tutor_client.get("/tutor/assets/study.js").status_code == 200
     assert tutor_client.get("/tutor/assets/../tutor.py").status_code == 404
