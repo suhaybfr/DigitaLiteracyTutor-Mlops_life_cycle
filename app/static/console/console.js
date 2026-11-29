@@ -444,7 +444,10 @@ el("check-quiz-btn").onclick = () => withBusy(el("check-quiz-btn"), async () => 
   el("drift-status").textContent = "Checking real quiz attempts from the Student app…";
   try {
     const r = await api("/telemetry/check-drift", { method: "POST" });
-    el("drift-status").textContent = "Checked " + r.window_rows + " attempts: " + r.drifted_features_count + " of 11 features drifted.";
+    el("drift-status").textContent = "Checked " + r.window_rows + " real quiz attempts" +
+      (r.excluded_non_real_rows ? " (" + r.excluded_non_real_rows + " simulated rows ignored)" : "") +
+      ": " + r.drifted_features_count + " of 11 features drifted" +
+      (r.window_rows < 30 ? ". Small sample: treat as indicative." : ".");
     renderDrift(await loadSummary());
   } catch (err) {
     el("drift-status").textContent = err.message;

@@ -385,7 +385,7 @@ Confirm everything is up before testing actions.
 **Do:** after Part 2 (S4–S7), click **Check real quiz attempts**. **Why:** drift-checks only real quiz answers (needs at least 5).
 | Check | Expected |
 |---|---|
-| App | "Checked N attempts: X of 11 features drifted"; under 30 rows the verdict says it is indicative only |
+| App | "Checked N real quiz attempts (M simulated rows ignored): X of 11 features drifted". N counts only Student-app quiz answers (plus outcomes recorded via `/telemetry/feedback`); simulator batches never count. Fewer than 5 real attempts → a clear refusal message. Under 30 rows the verdict is marked indicative |
 | Supabase `Q3` | A new row with `tag = manual_window_check` |
 | DagsHub | A new `drift_manual_window_check` run |
 

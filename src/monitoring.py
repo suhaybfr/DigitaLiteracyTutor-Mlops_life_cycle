@@ -299,8 +299,12 @@ def compute_drift_report(
     _save_to_db: bool = True,
     feature_weights: Optional[dict[str, float]] = None,
     prediction_drift: Optional[dict] = None,
+    summary_metadata: Optional[dict] = None,
 ) -> dict:
-    """Generate a data-drift report across the 11 engineered features."""
+    """Generate a data-drift report across the 11 engineered features.
+
+    ``summary_metadata`` (e.g. which population was analysed) is stored with the snapshot.
+    """
     os.makedirs(output_dir, exist_ok=True)
     tag = tag or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
@@ -370,6 +374,7 @@ def compute_drift_report(
         "low_sample": drift_results["low_sample"],
         "html_engine": html_engine,
         "prediction_drift": prediction_drift,
+        **(summary_metadata or {}),
         "drifted_features_count": drifted_count,
         "total_features_checked": len(shared_features),
         "feature_drift": drift_results["feature_drift"],
@@ -649,6 +654,7 @@ def run_full_monitoring(
     f1_drop_threshold: float = 0.05,
     log_to_mlflow: bool = False,
     alert: bool = True,
+    summary_metadata: Optional[dict] = None,
 ) -> dict:
     """Run data drift and (optionally) model performance drift together.
 
@@ -676,6 +682,7 @@ def run_full_monitoring(
         _save_to_db=not will_eval_model,
         feature_weights=weights,
         prediction_drift=prediction_drift,
+        summary_metadata=summary_metadata,
     )
 
     model_drift = None
@@ -767,6 +774,7 @@ def log_drift_check_to_mlflow(summary: dict, background: bool = True) -> Optiona
                     "engine": str(summary.get("engine", "scipy")),
                     "dataset_drifted": str(bool(summary.get("dataset_drifted"))).lower(),
                     "model_drift_detected": str(bool(md.get("model_drift_detected"))).lower(),
+                    "population": str(summary.get("population", "live_window")),
                 },
             )
             rid = run.info.run_id
@@ -779,6 +787,9 @@ def log_drift_check_to_mlflow(summary: dict, background: bool = True) -> Optiona
                 "n_current": float(summary.get("n_current", 0)),
                 "n_reference": float(summary.get("n_reference", 0)),
             }
+            if "excluded_non_real_rows" in summary:
+                vals["real_attempts"] = float(summary.get("real_attempts", 0))
+                vals["excluded_non_real_rows"] = float(summary["excluded_non_real_rows"])
             for feat, d in (summary.get("feature_details") or {}).items():
                 vals[f"effect_{feat}"] = float(d.get("ks_stat", 0.0))
                 vals[f"pvalue_{feat}"] = float(d.get("p_value", 1.0))

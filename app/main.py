@@ -2256,9 +2256,37 @@ def _resolve_active_reference_df(drift_dir: Path, seed: int = 42) -> pd.DataFram
     return generate_simulated_batch(profile="normal", count=300, seed=99)
 
 
+# Genuine human-generated rows, identified by the existing `source` tag:
+# * "live_assessment": Student-app quiz submissions (incl. PDF quizzes)
+# * "tutor_xai" / "tutor_ui": attempts scored then given a real outcome by a person via
+#   /telemetry/feedback; counted only once that outcome (label) has been recorded.
+# Simulator batches ("simulator_<profile>") and unlabelled diagnostic calls ("api_*",
+# unlabelled "tutor_xai") are never real attempts.
+REAL_ATTEMPT_SOURCES = ("live_assessment",)
+MANUAL_OUTCOME_SOURCES = ("tutor_xai", "tutor_ui")
+MIN_REAL_ATTEMPTS = 5
+
+
+def _real_attempts_only(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep only genuine attempts (no source column => none are real)."""
+    if "source" not in df.columns:
+        return df.iloc[0:0]
+    labelled = (
+        df[TARGET_COL].isin([0, 1]) if TARGET_COL in df.columns else df["source"].isna()
+    )
+    keep = df["source"].isin(REAL_ATTEMPT_SOURCES) | (
+        df["source"].isin(MANUAL_OUTCOME_SOURCES) & labelled
+    )
+    return df[keep].reset_index(drop=True)
+
+
 @app.post("/telemetry/check-drift", tags=["Monitoring"])
 def check_window_drift():
-    """Evaluate 11-feature KS & model drift on the active window (e.g. >=5 manual rows)."""
+    """Drift-check only REAL quiz attempts from the Student app in the active window.
+
+    Simulator batches (``simulator_*``) and diagnostic calls share the live window but are
+    excluded here; C4-C6 (``/telemetry/simulate``) still evaluate the whole window.
+    """
     from src.monitoring import run_full_monitoring
 
     flush_pending_telemetry()
@@ -2267,20 +2295,36 @@ def check_window_drift():
     retrain_doc = _get_latest_retrain_status(drift_dir)
     watermark = int(retrain_doc.get("watermark_rows", 0))
 
-    win_all = load_live_interactions(labeled_only=False, since_row=watermark)
-    win_labeled = load_live_interactions(labeled_only=True, since_row=watermark)
-    if len(win_all) < 5:
+    window = load_live_interactions(labeled_only=False, since_row=watermark)
+    win_all = _real_attempts_only(window)
+    labelled = win_all[TARGET_COL].isin([0, 1]) if TARGET_COL in win_all.columns else None
+    win_labeled = win_all[labelled].reset_index(drop=True) if labelled is not None else win_all
+    excluded = int(len(window) - len(win_all))
+    if len(win_all) < MIN_REAL_ATTEMPTS:
         raise HTTPException(
             status_code=400,
             detail=(
-                f"Need at least 5 interactions in the active window to run drift checks "
-                f"(currently {len(win_all)})."
+                f"Need at least {MIN_REAL_ATTEMPTS} real quiz attempts from the Student app "
+                f"to run this check (found {len(win_all)}; {excluded} simulated or unlabelled "
+                "diagnostic rows in the window were ignored)."
             ),
         )
 
     ref_df = _resolve_active_reference_df(drift_dir)
-    eval_cur = win_labeled if len(win_labeled) >= 5 else win_all
-    has_labels = len(win_labeled) >= 5 and TARGET_COL in ref_df.columns
+    eval_cur = win_labeled if len(win_labeled) >= MIN_REAL_ATTEMPTS else win_all
+    has_labels = len(win_labeled) >= MIN_REAL_ATTEMPTS and TARGET_COL in ref_df.columns
+    quiz_rows = int(win_all["source"].isin(REAL_ATTEMPT_SOURCES).sum())
+    population = {
+        "population": "real_quiz_attempts",
+        "source_filter": [
+            *REAL_ATTEMPT_SOURCES,
+            *(f"{src}+labelled" for src in MANUAL_OUTCOME_SOURCES),
+        ],
+        "real_attempts": int(len(win_all)),
+        "quiz_attempts": quiz_rows,
+        "manual_outcomes": int(len(win_all) - quiz_rows),
+        "excluded_non_real_rows": excluded,
+    }
     drift = run_full_monitoring(
         reference_df=ref_df,
         current_df=eval_cur,
@@ -2288,14 +2332,22 @@ def check_window_drift():
         output_dir=str(drift_dir),
         tag="manual_window_check",
         log_to_mlflow=False,
+        summary_metadata=population,
     )
     _sync_drift_and_retrain_metrics()
     request_grafana_push()
     md = drift.get("model_drift") or {}
     return {
-        "window_rows": len(win_all),
+        "window_rows": len(win_all),  # rows actually analysed (real attempts only)
         "labeled_window_rows": len(win_labeled),
+        "analysed_rows": int(len(eval_cur)),
+        "quiz_attempts": quiz_rows,
+        "manual_outcomes": int(len(win_all) - quiz_rows),
+        "excluded_non_real_rows": excluded,
+        "total_window_rows": int(len(window)),
+        "population": "real_quiz_attempts",
         "drift_share": round(float(drift.get("drift_share", 0.0)), 4),
+        "weighted_drift_share": round(float(drift.get("weighted_drift_share", 0.0)), 4),
         "drifted_features_count": int(drift.get("drifted_features_count", 0)),
         "dataset_drifted": bool(drift.get("dataset_drifted", False)),
         "model_drift_detected": bool(md.get("model_drift_detected", False)),
