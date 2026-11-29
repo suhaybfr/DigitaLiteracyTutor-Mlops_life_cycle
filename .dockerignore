@@ -57,6 +57,9 @@ data/
 monitoring/
 reports/*
 !reports/baseline_metrics.json
+!reports/svm_metrics.json
+!reports/cv_results.csv
+!reports/experiment_results.csv
 
 # Phase 3 tutor: ship course documents, but never the local vector store
 !docs/
