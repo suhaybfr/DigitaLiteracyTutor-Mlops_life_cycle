@@ -28,16 +28,16 @@ def _rows(n: int, source: str, seed: int) -> list[dict]:
     return batch.to_dict(orient="records")
 
 
-def _c4_to_c6_window() -> None:
+def _c4_to_c6_window() -> list[dict]:
     """The window from the bug report: 16 real + 240 normal + 160 struggling + 120 drifted."""
-    append_interactions(
-        _rows(16, "live_assessment", 1) + _rows(240, "simulator_normal", 2)
-        + _rows(160, "simulator_struggling", 3) + _rows(120, "simulator_drifted", 4)
-    )
+    rows = (_rows(16, "live_assessment", 1) + _rows(240, "simulator_normal", 2)
+            + _rows(160, "simulator_struggling", 3) + _rows(120, "simulator_drifted", 4))
+    append_interactions(rows)
+    return rows
 
 
 def test_reference_uses_only_real_and_normal_rows(client, tmp_path):
-    _c4_to_c6_window()
+    rows = _c4_to_c6_window()
     res = client.post("/telemetry/reference/from-window")
     assert res.status_code == 200, res.text
     body = res.json()
@@ -49,8 +49,11 @@ def test_reference_uses_only_real_and_normal_rows(client, tmp_path):
     assert "280 stress-test or diagnostic rows excluded" in body["message"]
     ref = pd.read_csv(tmp_path / "drift" / "active_reference.csv")
     assert len(ref) == 256
-    # The stress cohorts would have pushed typical attempts up to ~3; normal is ~1.3
-    assert ref["attempt_count"].mean() < 2.0
+    # Exactly the real + normal rows, in order (works with or without the DVC data)
+    keep = ("live_assessment", "simulator_normal")
+    kept = pd.DataFrame([r for r in rows if r["source"] in keep])
+    assert ref["attempt_count"].tolist() == pytest.approx(kept["attempt_count"].tolist())
+    assert ref["attempt_count"].mean() < pd.DataFrame(rows)["attempt_count"].mean()
     status = json.loads((tmp_path / "drift" / "latest_status.json").read_text())
     assert status["reference_breakdown"]["excluded_total"] == 280
     assert status["watermark_rows"] == 536
