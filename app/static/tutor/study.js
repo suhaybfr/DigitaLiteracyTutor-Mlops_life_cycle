@@ -63,6 +63,26 @@ function resolveApiBase() {
 
 const API_BASE = resolveApiBase();
 
+// Active model badge. Source of truth is the backend (/health), never a constant, so it
+// follows promotions and rollbacks. Refreshed on page load, when the tab becomes visible
+// again, and from every quiz submission (which reports the model that scored it). No
+// polling, so an idle page doesn't keep the scale-to-zero container awake.
+function showModelVersion(version) {
+  if (!version) return;
+  const pill = el("live-pill");
+  if (pill && pill.textContent !== version) pill.textContent = version;
+}
+
+async function refreshModelVersion() {
+  try {
+    const health = await apiFetch("/health", { cache: "no-store" });
+    showModelVersion(health.model_version);
+  } catch (_) {
+    const pill = el("live-pill");
+    if (pill && pill.textContent === "model …") pill.textContent = "model unavailable";
+  }
+}
+
 async function apiFetch(url, options) {
   const opts = { ...(options || {}) };
   const adminKey = sessionStorage.getItem("mlops_admin_key") || "";
@@ -761,6 +781,7 @@ if (el("lp-submit-btn")) {
           ms_first_response: firstAttemptMs,
         }),
       });
+      showModelVersion(res.model_version);
       latestInteractionId = res.interaction_id || null;
       if (res.document_id && active.id !== res.document_id) {
         const matchedBook = books.find(b => b.id === res.document_id);
@@ -901,3 +922,8 @@ Promise.all([
     }),
   initLivePractice(),
 ]).finally(() => lock(false));
+
+refreshModelVersion();
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshModelVersion();
+});

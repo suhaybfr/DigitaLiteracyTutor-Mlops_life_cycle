@@ -378,3 +378,26 @@ def test_internal_prompt_labels_are_stripped_and_quiz_question_reaches_prompt(
     prompt = fake_llm.calls[-1][-1].content
     assert "CURRENT QUIZ QUESTION" in prompt and "real URL" in prompt
     assert "Never mention or label them" in fake_llm.calls[-1][0].content
+
+
+def test_student_model_badge_comes_from_backend_not_a_constant(tutor_client, client, monkeypatch):
+    """The header badge must show the serving model reported by /health, never a baked-in name."""
+    import re
+
+    import app.main as main
+
+    page = tutor_client.get("/tutor/").text
+    badge = re.search(r'<span id="live-pill"[^>]*>([^<]*)</span>', page).group(1)
+    assert "random_forest" not in badge  # placeholder only; filled at runtime
+
+    js = tutor_client.get("/tutor/assets/study.js").text
+    assert 'apiFetch("/health", { cache: "no-store" })' in js
+    assert "showModelVersion(health.model_version)" in js
+    assert "showModelVersion(res.model_version)" in js  # each quiz submit refreshes it
+    assert "visibilitychange" in js
+
+    # /health is the source of truth and follows the in-memory active model (e.g. after a
+    # promotion) with no frontend change.
+    monkeypatch.setattr(main, "_model_version", "random_forest_retrained_v42")
+    health = client.get("/health")
+    assert health.json()["model_version"] == "random_forest_retrained_v42"
