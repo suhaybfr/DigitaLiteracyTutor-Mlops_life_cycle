@@ -3,7 +3,8 @@
 Converts the active ``prometheus_client.REGISTRY`` (plus ``up{job="student-predictor-api"}=1``)
 into OpenTelemetry OTLP/HTTP JSON and pushes it to Grafana Cloud's OTLP gateway
 (e.g. ``https://otlp-gateway-prod-ap-south-1.grafana.net/otlp/v1/metrics``)
-on a background daemon thread.
+on a background daemon thread every ``GRAFANA_PUSH_INTERVAL_SECONDS`` (default 10 s, min 5 s),
+plus an immediate debounced push whenever ``request_grafana_push()`` is called.
 
 Gracefully no-ops when ``GRAFANA_OTLP_ENDPOINT``, ``GRAFANA_OTLP_USER``, or
 ``GRAFANA_OTLP_TOKEN`` is unset so offline CI and local dev make zero outbound calls.
@@ -21,6 +22,19 @@ import requests
 
 _pusher_started = False
 _pusher_lock = threading.Lock()
+_push_now = threading.Event()
+# Coalesce bursts (e.g. simulate -> drift check -> retrain) into one push
+_PUSH_DEBOUNCE_SECONDS = 1.0
+
+
+def request_grafana_push() -> None:
+    """Ask the background pusher to push right away (no-op when not running).
+
+    Called after state changes (drift checks, simulated traffic, retrain, reload, reset) so
+    Grafana Cloud reflects a demo action within seconds instead of the next interval tick.
+    """
+    if _pusher_started:
+        _push_now.set()
 
 
 def get_grafana_otlp_config() -> Optional[Dict[str, Any]]:
@@ -30,9 +44,9 @@ def get_grafana_otlp_config() -> Optional[Dict[str, Any]]:
     if not (endpoint and user and token):
         return None
     try:
-        interval = max(10, int(os.environ.get("GRAFANA_PUSH_INTERVAL_SECONDS", "20")))
+        interval = max(5, int(os.environ.get("GRAFANA_PUSH_INTERVAL_SECONDS", "10")))
     except ValueError:
-        interval = 20
+        interval = 10
     job = (
         os.environ.get("GRAFANA_JOB_NAME", "student-predictor-api").strip()
         or "student-predictor-api"
@@ -177,7 +191,10 @@ def start_grafana_metrics_pusher(
                 else:
                     print(f"[GrafanaPush] WARN: push failing: {res.get('error')}", flush=True)
                 last_ok = ok
-            time.sleep(interval)
+            # Wake at the regular interval, or early when request_grafana_push() fires
+            if _push_now.wait(timeout=interval):
+                time.sleep(_PUSH_DEBOUNCE_SECONDS)
+                _push_now.clear()
 
     thread = threading.Thread(target=_loop, name="grafana-otlp-pusher", daemon=True)
     thread.start()

@@ -1,0 +1,162 @@
+{
+  "title": "AI Digital Literacy Assistant — API Latency",
+  "description": "Live per-route and per-stage latency (rolling p50/p95/p99 over the last 250 calls) from service_latency_ms.",
+  "uid": "student-perf-latency",
+  "timezone": "browser",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "tags": ["mlops", "latency", "sla"],
+  "panels": [
+    {
+      "id": 100,
+      "type": "row",
+      "title": "Row 1 — Every API route (server-side, rolling last 250 calls)",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0},
+      "collapsed": false
+    },
+    {
+      "id": 1,
+      "title": "p95 by API route (ms)",
+      "description": "End-to-end handler time per route template, measured by RouteLatencyMiddleware. Slowest routes first in the legend.",
+      "type": "bargauge",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 10, "w": 12, "x": 0, "y": 1},
+      "options": {"orientation": "horizontal", "displayMode": "basic", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 300}, {"color": "red", "value": 1000}]}
+        }
+      },
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sort_desc(service_latency_ms{quantile=\"p95\", component=~\"(GET|POST|PUT|DELETE) .*\"})", "legendFormat": "{{component}}"}]
+    },
+    {
+      "id": 12,
+      "title": "p95 over time by API route (ms)",
+      "description": "Watch a route's p95 move as you click through the demo.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 10, "w": 12, "x": 12, "y": 1},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 300}, {"color": "red", "value": 1000}]}
+        }
+      },
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{quantile=\"p95\", component=~\"(GET|POST|PUT|DELETE) .*\"}", "legendFormat": "{{component}}"}]
+    },
+
+    {
+      "id": 200,
+      "type": "row",
+      "title": "Row 2 — Model serving hot path",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 11},
+      "collapsed": false
+    },
+    {
+      "id": 14,
+      "title": "POST /predict — p50 / p95 / p99 (ms)",
+      "description": "Random Forest scoring only (target p95 ≤ 50 ms).",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 12},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 50}, {"color": "red", "value": 150}]}
+        }
+      },
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict\", quantile=\"p50\"}", "legendFormat": "p50"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict\", quantile=\"p95\"}", "legendFormat": "p95"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict\", quantile=\"p99\"}", "legendFormat": "p99"}
+      ]
+    },
+    {
+      "id": 15,
+      "title": "POST /predict/explain — p50 / p95 / p99 (ms)",
+      "description": "Scoring + vectorized Monte-Carlo Shapley attribution (target p95 ≤ 150 ms).",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 12},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 150}, {"color": "red", "value": 400}]}
+        }
+      },
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict_explain\", quantile=\"p50\"}", "legendFormat": "p50"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict_explain\", quantile=\"p95\"}", "legendFormat": "p95"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"predict_explain\", quantile=\"p99\"}", "legendFormat": "p99"}
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Quiz submit — p50 / p95 (ms)",
+      "description": "Answer → 11 live features → score → feature-store update (target p95 ≤ 800 ms).",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 12},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 800}, {"color": "red", "value": 2000}]}
+        }
+      },
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"assessment_submit\", quantile=\"p50\"}", "legendFormat": "p50"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"assessment_submit\", quantile=\"p95\"}", "legendFormat": "p95"}
+      ]
+    },
+
+    {
+      "id": 300,
+      "type": "row",
+      "title": "Row 3 — Dependencies (database & LLM)",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 20},
+      "collapsed": false
+    },
+    {
+      "id": 18,
+      "title": "Postgres pool query — p50 / p95 (ms)",
+      "description": "Pooled psycopg connection checkout + query (Supabase). Spikes after idle = liveness probe / reconnect.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 21},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 400}, {"color": "red", "value": 1500}]}
+        }
+      },
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"db_query\", quantile=\"p50\"}", "legendFormat": "p50"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"db_query\", quantile=\"p95\"}", "legendFormat": "p95"}
+      ]
+    },
+    {
+      "id": 19,
+      "title": "RAG tutor (retrieval + Gemini) — p50 / p95 (ms)",
+      "description": "Full /tutor/ask pipeline including the Gemini call (target p95 ≤ 6 s).",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 21},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": 0}, {"color": "yellow", "value": 4000}, {"color": "red", "value": 8000}]}
+        }
+      },
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"tutor_ask\", quantile=\"p50\"}", "legendFormat": "p50"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "service_latency_ms{component=\"tutor_ask\", quantile=\"p95\"}", "legendFormat": "p95"}
+      ]
+    }
+  ]
+}

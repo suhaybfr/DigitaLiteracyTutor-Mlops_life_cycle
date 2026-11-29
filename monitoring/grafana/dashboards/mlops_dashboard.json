@@ -4,8 +4,12 @@
   "uid": "student-perf-mlops",
   "timezone": "browser",
   "schemaVersion": 38,
-  "version": 5,
+  "version": 6,
   "refresh": "5s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
   "tags": ["mlops", "random-forest", "drift", "retrain", "rag-tutor", "xai"],
   "panels": [
     {
@@ -237,7 +241,7 @@
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 7, "w": 4, "x": 20, "y": 11},
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "rate(prediction_errors_total[5m])", "legendFormat": "{{endpoint}} - {{error_type}}"}]
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "rate(prediction_errors_total[1m])", "legendFormat": "{{endpoint}} - {{error_type}}"}]
     },
     {
       "id": 16,
@@ -245,7 +249,7 @@
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 6, "w": 12, "x": 0, "y": 18},
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum(increase(prediction_probability_bucket[10m])) by (le)", "legendFormat": "le={{le}}"}]
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum(increase(prediction_probability_bucket[2m])) by (le)", "legendFormat": "le={{le}}"}]
     },
     {
       "id": 17,
@@ -253,7 +257,7 @@
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 6, "w": 12, "x": 12, "y": 18},
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum(increase(batch_prediction_size_bucket[10m])) by (le)", "legendFormat": "le={{le}}"}]
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum(increase(batch_prediction_size_bucket[2m])) by (le)", "legendFormat": "le={{le}}"}]
     },
 
     {
@@ -358,7 +362,7 @@
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 6, "w": 6, "x": 5, "y": 33},
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "rate(tutor_requests_total[5m])", "legendFormat": "{{source_type}} - {{status}}"}]
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "rate(tutor_requests_total[1m])", "legendFormat": "{{source_type}} - {{status}}"}]
     },
     {
       "id": 25,
@@ -384,7 +388,7 @@
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 6, "w": 4, "x": 16, "y": 33},
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "increase(tutor_errors_total[5m])", "legendFormat": "{{error_type}}"}]
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "increase(tutor_errors_total[2m])", "legendFormat": "{{error_type}}"}]
     },
     {
       "id": 27,
@@ -399,7 +403,7 @@
     },
     {
       "id": 28,
-      "title": "Alert Notifications — Sent vs Deduplicated (10m)",
+      "title": "Alert Notifications — Sent vs Deduplicated (5m)",
       "type": "timeseries",
       "description": "Discord/email pages actually delivered vs. repeats suppressed by the ALERT_COOLDOWN_SECONDS dedup window. A high suppressed count means an ongoing incident, not more incidents.",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
@@ -410,7 +414,7 @@
           "decimals": 0
         }
       },
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum by (outcome) (increase(alert_notifications_total[10m]))", "legendFormat": "{{outcome}}"}]
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "sum by (outcome) (increase(alert_notifications_total[5m]))", "legendFormat": "{{outcome}}"}]
     },
     {
       "id": 29,
