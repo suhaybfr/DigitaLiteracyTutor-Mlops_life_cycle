@@ -39,6 +39,8 @@ On every push to `main`, the 6th CI job (`deploy-azure`) will automatically roll
 
 ## 3. Connect Grafana Cloud + Gmail Alert Paging
 
+Once deployed, the operator UI is at `https://<your-aca-fqdn>/console/` (model selection, drift, retrain-and-approve, latency) and the student app at `/tutor/`.
+
 ### A. Gmail SMTP Paging (Direct from App & Retrain Worker)
 1. Create a Gmail **App Password** (Google Account → Security → 2-Step Verification → App passwords).
 2. Add to `.env` (then re-run `./infra/deploy_azure.sh`):
