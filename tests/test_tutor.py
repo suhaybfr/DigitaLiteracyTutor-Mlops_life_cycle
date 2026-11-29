@@ -22,6 +22,7 @@ from llama_index.core.embeddings import MockEmbedding  # noqa: E402
 from llama_index.core.llms import ChatMessage, ChatResponse, MessageRole  # noqa: E402
 
 import app.tutor as tutor  # noqa: E402
+from src.storage import reset_storage  # noqa: E402
 
 
 class FakeLLM:
@@ -53,6 +54,13 @@ def tutor_client(tmp_path, monkeypatch, fake_llm):
     monkeypatch.setenv("GOOGLE_API_KEY", "offline-test-key")
     monkeypatch.setattr(tutor, "_get_embed_model", lambda: MockEmbedding(embed_dim=384))
     monkeypatch.setattr(tutor, "_get_llm", lambda api_key: fake_llm)
+    # Isolate the local storage backend (quiz items) and never call Gemini for quiz framing
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("LIVE_INTERACTIONS_PATH", str(tmp_path / "live" / "interactions.csv"))
+    monkeypatch.setattr(
+        "src.pdf_quiz_generator.generate_quiz_items_from_pdf", lambda **kwargs: []
+    )
+    reset_storage()
     tutor.reset_store()
 
     app = FastAPI()
@@ -60,6 +68,7 @@ def tutor_client(tmp_path, monkeypatch, fake_llm):
     with TestClient(app) as client:
         yield client
     tutor.reset_store()
+    reset_storage()
 
 
 STRUGGLING_CONTEXT = {
@@ -304,3 +313,45 @@ def test_tutor_ui_assets_and_closed_loop_elements(tutor_client):
     assert tutor_client.get("/tutor/assets/study.css").status_code == 200
     assert tutor_client.get("/tutor/assets/study.js").status_code == 200
     assert tutor_client.get("/tutor/assets/../tutor.py").status_code == 404
+
+
+def test_pdf_upload_frames_quiz_counts_survive_reload_and_delete_cleans_up(
+    tutor_client, monkeypatch
+):
+    from src.pdf_quiz_generator import _validate_generated_items
+    from src.storage import get_storage
+
+    calls = []
+
+    def _fake_generate(document_id, filename, pages_text, num_questions=4):
+        calls.append(document_id)
+        raw = [
+            {
+                "prompt": f"Question {i} about chlorophyll?",
+                "options": [f"Right {i}", f"Wrong {i}a", f"Wrong {i}b", f"Wrong {i}c"],
+                "correct_answer": f"Right {i}",
+                "hints": ["Think about light.", "Which pigment is green?"],
+                "bottom_hint_text": "Chlorophyll is the pigment that absorbs light.",
+            }
+            for i in range(num_questions)
+        ]
+        return _validate_generated_items(raw, document_id, filename, max_items=num_questions)
+
+    monkeypatch.setattr("src.pdf_quiz_generator.generate_quiz_items_from_pdf", _fake_generate)
+    data = course_pdf("Chlorophyll absorbs light during photosynthesis.")
+    book = upload(tutor_client, data).json()
+    assert book["generated_questions"] == 4
+
+    # Page reload: list endpoint must still report the quiz (not reset to 0)
+    (listed,) = tutor_client.get("/tutor/documents").json()
+    assert listed["generated_questions"] == 4
+
+    # Duplicate upload reuses the existing quiz without another LLM call
+    assert upload(tutor_client, data).json()["generated_questions"] == 4
+    assert len(calls) == 1
+
+    skill = "pdf:" + book["id"][:12]
+    assert len(get_storage().list_assessment_items(skill_name=skill)) == 4
+    deleted = tutor_client.delete(f"/tutor/documents/{book['id']}").json()
+    assert deleted["removed_quiz_items"] == 4
+    assert get_storage().list_assessment_items(skill_name=skill) == []

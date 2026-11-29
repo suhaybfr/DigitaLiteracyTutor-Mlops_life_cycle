@@ -263,3 +263,52 @@ def test_socratic_prompt_builder_never_leaks_answer():
         item=item, selected_answer=item["correct_answer"], is_correct=True, needs_intervention=False
     )
     assert p_ok is None
+
+
+def test_pdf_quiz_generator_validation_and_storage_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from src.pdf_quiz_generator import _validate_generated_items, generate_quiz_items_from_pdf
+    from src.storage import get_storage, reset_storage
+
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("LIVE_INTERACTIONS_PATH", str(tmp_path / "live.csv"))
+    monkeypatch.setenv("DRIFT_REPORTS_DIR", str(tmp_path / "drift"))
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    reset_storage()
+
+    # Offline without GOOGLE_API_KEY -> gracefully returns []
+    assert (
+        generate_quiz_items_from_pdf("abc123456789def", "notes.pdf", ["Long enough text " * 10])
+        == []
+    )
+
+    # Validated items keep exact schema, hints, is_skill_unmapped=1, and doc metadata
+    raw = [
+        {
+            "prompt": "What does HTTPS protect during browsing?",
+            "options": [
+                "Encrypts data in transit between browser and server",
+                "Deletes browser cookies automatically",
+                "Increases Wi-Fi router signal range",
+                "Replaces password managers",
+            ],
+            "correct_answer": "Encrypts data in transit between browser and server",
+            "hints": ["Think about what TLS/SSL adds to HTTP."],
+            "bottom_hint_text": "HTTPS encrypts traffic in transit using TLS.",
+        }
+    ]
+    items = _validate_generated_items(raw, "abc123456789def", "notes.pdf", max_items=4)
+    assert len(items) == 1
+    assert items[0]["item_id"] == "pdf_abc123456789_01"
+    assert items[0]["skill_name"] == "pdf:abc123456789"
+    assert items[0]["is_skill_unmapped"] == 1
+    assert len(items[0]["hints"]) == 2
+
+    store = get_storage()
+    store.upsert_assessment_item(items[0])
+    assert len(store.list_assessment_items(skill_name="pdf:abc123456789")) == 1
+    removed = store.delete_assessment_items_by_doc("abc123456789def")
+    assert removed == 1
+    assert store.list_assessment_items(skill_name="pdf:abc123456789") == []
+    reset_storage()

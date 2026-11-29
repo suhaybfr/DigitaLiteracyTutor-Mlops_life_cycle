@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Digital Literacy Assistant · Study room &amp; MLOps</title>
-  <link rel="stylesheet" href="/tutor/assets/study.css?v=m7">
-  <script defer src="/tutor/assets/study.js?v=m7"></script>
+  <link rel="stylesheet" href="/tutor/assets/study.css?v=m9">
+  <script defer src="/tutor/assets/study.js?v=m9"></script>
 </head>
 <body>
   <header class="site-header">
@@ -73,7 +73,7 @@
                 <label class="field">
                   <span>Topic Module</span>
                   <select id="lp-skill-filter">
-                    <option value="">All Topics (18 questions)</option>
+                    <option value="">All topics (built-in + uploaded PDFs)</option>
                     <option value="phishing_cyber_hygiene">Phishing &amp; Cyber Hygiene (4)</option>
                     <option value="source_credibility">Source Credibility (4)</option>
                     <option value="digital_privacy">Digital Privacy (4)</option>
@@ -88,6 +88,7 @@
                 <span>Completed Items: <strong id="lp-setup-attempts" class="mono">0</strong></span>
               </div>
 
+              <p id="lp-setup-note" class="note" role="status" hidden></p>
               <button type="button" id="lp-start-quiz-btn" class="btn-solid">Start Quiz</button>
             </div>
 
@@ -399,13 +400,13 @@
           <div class="section-head">
             <h2>Upload Course PDF</h2>
             <p class="muted">
-              Extracts text page-by-page with <code>pypdf</code> and indexes 512-token chunks locally into ChromaDB using CPU-only ONNX <code>all-MiniLM-L6-v2</code> embeddings.
+              Extracts text page by page with <code>pypdf</code>, embeds 512-token chunks with CPU-only ONNX <code>all-MiniLM-L6-v2</code> (Supabase pgvector in the cloud, ChromaDB locally), and frames a 4-question practice quiz grounded in the reading.
             </p>
           </div>
 
           <div class="upload-box">
             <p><strong>Text-based PDF</strong> · up to 10 MiB and 200 pages</p>
-            <p class="muted-xs">Content-addressed by SHA-256; duplicate uploads reuse the existing collection.</p>
+            <p class="muted-xs">Content-addressed by SHA-256: re-uploading the same file reuses its index and quiz. Scanned (image-only) PDFs have no extractable text.</p>
             <button id="upload" type="button" class="btn-solid">Choose PDF File</button>
             <input id="file" type="file" accept="application/pdf,.pdf" hidden>
           </div>

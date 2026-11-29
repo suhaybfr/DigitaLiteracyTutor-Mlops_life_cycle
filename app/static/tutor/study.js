@@ -113,9 +113,16 @@ async function apiFetch(url, options) {
 function lock(value) {
   busy = value;
   for (const button of document.querySelectorAll("main button")) {
-    button.disabled = value;
+    // Buttons disabled for a reason (answered option, exhausted hints) stay disabled
+    button.disabled = value || button.dataset.sticky === "1";
   }
   el("question").readOnly = value;
+}
+
+function setSticky(button, disabled) {
+  if (!button) return;
+  button.dataset.sticky = disabled ? "1" : "";
+  button.disabled = disabled || busy;
 }
 
 function setBanner(dotClass, headline, copy) {
@@ -453,7 +460,29 @@ function renderDriftInspector(summary, preserveBanner) {
   }
 }
 
+function syncPdfQuizFilterOptions() {
+  const filter = el("lp-skill-filter");
+  if (!filter) return;
+  const prev = filter.value;
+  for (const opt of Array.from(filter.querySelectorAll('option[data-pdf-opt="1"]'))) {
+    opt.remove();
+  }
+  for (const b of books) {
+    if (!b || !b.id || !b.generated_questions) continue;
+    const opt = document.createElement("option");
+    opt.value = "pdf:" + b.id.slice(0, 12);
+    opt.textContent = "PDF · " + b.filename + " (" + b.generated_questions + ")";
+    opt.dataset.pdfOpt = "1";
+    opt.dataset.docId = b.id;
+    filter.append(opt);
+  }
+  if (Array.from(filter.options).some(o => o.value === prev)) {
+    filter.value = prev;
+  }
+}
+
 function renderLibrary() {
+  syncPdfQuizFilterOptions();
   const nav = el("library");
   nav.replaceChildren();
   for (const source of [curriculum, ...books]) {
@@ -465,7 +494,11 @@ function renderLibrary() {
     const meta = element(
       "span",
       source.id
-        ? source.pages_indexed + " readable pages · " + source.chunks + " chunks"
+        ? source.pages_indexed +
+            " readable pages · " +
+            source.chunks +
+            " chunks" +
+            (source.generated_questions ? " · " + source.generated_questions + "-question quiz" : " · no quiz")
         : "Source credibility, privacy, phishing, search, software"
     );
     meta.className = "muted-xs";
@@ -475,7 +508,26 @@ function renderLibrary() {
     const right = element("span");
     right.style.display = "inline-flex";
     right.style.alignItems = "center";
-    right.style.gap = "8px";
+    right.style.gap = "10px";
+    if (source.id && source.generated_questions > 0) {
+      const quizBtn = element("span", "Practice Quiz");
+      quizBtn.className = "muted-xs";
+      quizBtn.style.textDecoration = "underline";
+      quizBtn.style.fontWeight = "600";
+      quizBtn.title = "Start an assessment quiz framed from this PDF";
+      quizBtn.onclick = async evt => {
+        evt.stopPropagation();
+        if (busy) return;
+        select(source);
+        const filter = el("lp-skill-filter");
+        if (filter) filter.value = "pdf:" + source.id.slice(0, 12);
+        setAssessmentMode("live");
+        setQuizView("idle");
+        switchTab("tutor");
+        await startQuizSession();
+      };
+      right.append(quizBtn);
+    }
     const action = element("span", source.id === active.id ? "Active" : "Select →");
     action.className = "muted-xs";
     right.append(action);
@@ -489,11 +541,17 @@ function renderLibrary() {
         if (busy) return;
         lock(true);
         try {
-          await apiFetch("/tutor/documents/" + encodeURIComponent(source.id), { method: "DELETE" });
+          const out = await apiFetch("/tutor/documents/" + encodeURIComponent(source.id), { method: "DELETE" });
           books = books.filter(b => b.id !== source.id);
+          if (lpItems.some(it => it.document_id === source.id) && lpQuizState !== "idle") {
+            stopLpTimer(false);
+            setQuizView("idle");
+          }
           if (active.id === source.id) select(curriculum);
           else renderLibrary();
-          el("file-status").textContent = "Removed " + source.filename + ".";
+          const removedQs = out.removed_quiz_items || 0;
+          el("file-status").textContent =
+            "Removed " + source.filename + (removedQs ? " and its " + removedQs + " quiz questions." : ".");
         } catch (error) {
           el("file-status").textContent = error.message;
         } finally {
@@ -907,6 +965,11 @@ el("full-reset-btn").onclick = async () => {
       { method: "POST" }
     );
     books = [];
+    stopLpTimer(false);
+    lpItems = [];
+    setQuizView("idle");
+    setLpSetupNote("");
+    if (el("lp-skill-filter")) el("lp-skill-filter").value = "";
     select(curriculum);
     el("drift-tbody").innerHTML = '<tr><td colspan="7" class="empty-cell">Full demo reset complete. Inject a batch or log ≥5 manual attempts to begin.</td></tr>';
     await Promise.all([refreshTelemetrySummary(true), loadModelExplainabilityOverview()]);
@@ -937,7 +1000,7 @@ el("file").onchange = async () => {
     return;
   }
   lock(true);
-  el("file-status").textContent = "Indexing " + file.name + "…";
+  el("file-status").textContent = "Indexing " + file.name + " and framing a practice quiz… (usually 5–20 s)";
   try {
     const book = await apiFetch("/tutor/documents?filename=" + encodeURIComponent(file.name), {
       method: "POST",
@@ -946,8 +1009,15 @@ el("file").onchange = async () => {
     });
     books = [...books.filter(b => b.id !== book.id), book].sort((a, b) => a.filename.localeCompare(b.filename));
     select(book);
-    el("file-status").textContent =
+    const filter = el("lp-skill-filter");
+    if (filter && book.generated_questions > 0) {
+      filter.value = "pdf:" + book.id.slice(0, 12);
+    }
+    const summary =
       "Indexed " + book.filename + " (" + book.pages_indexed + "/" + book.pages + " pages, " + book.chunks + " chunks).";
+    el("file-status").textContent = book.generated_questions
+      ? summary + " " + book.generated_questions + " practice questions are ready: use Practice Quiz."
+      : summary + " No practice quiz this time (quiz framing needs a Gemini key and enough readable text). The tutor still works.";
   } catch (error) {
     el("file-status").textContent = error.message;
   } finally {
@@ -1179,8 +1249,9 @@ async function loadLpItemAt(idx) {
     lpAttemptsOnItem = 0;
     lpItemSolved = false;
 
-    el("lp-q-skill").textContent = lpCurrentItem.skill_name.replaceAll("_", " ") +
-      " · ease " + Math.round(lpCurrentItem.problem_difficulty * 100) + "%";
+    el("lp-q-skill").textContent =
+      (lpCurrentItem.source_label || lpCurrentItem.skill_name.replaceAll("_", " ")) +
+      " · typical pass rate " + Math.round(lpCurrentItem.problem_difficulty * 100) + "%";
     el("lp-prompt").textContent = lpCurrentItem.prompt;
     renderLpOptions(lpCurrentItem.options || []);
 
@@ -1188,7 +1259,7 @@ async function loadLpItemAt(idx) {
     hintsBox.replaceChildren();
     hintsBox.hidden = true;
     el("lp-hint-btn").textContent = "Hint (0/" + lpCurrentItem.hint_total + ")";
-    el("lp-hint-btn").disabled = false;
+    setSticky(el("lp-hint-btn"), false);
 
     const subBtn = el("lp-submit-btn");
     subBtn.hidden = false;
@@ -1221,15 +1292,32 @@ async function startQuizSession() {
   try {
     const skill = el("lp-skill-filter")?.value || "";
     const qs = skill ? "?skill_name=" + encodeURIComponent(skill) : "";
+    setLpSetupNote("");
     const res = await apiFetch("/assessment/items" + qs);
     lpItems = res.items || [];
     lpSessionStats = { solved: 0, firstTrySolved: 0, attemptedItems: 0, hintsTotal: 0, interventions: 0 };
-    if (!lpItems.length) return;
+    if (!lpItems.length) {
+      setLpSetupNote(
+        skill.startsWith("pdf:")
+          ? "This PDF has no practice questions yet. Re-upload it with a Gemini key configured, or pick another topic."
+          : "No questions found for this topic. Pick another topic or reset the demo."
+      );
+      return;
+    }
     setQuizView("active");
     await loadLpItemAt(0);
+  } catch (error) {
+    setLpSetupNote("Could not start the quiz: " + error.message);
   } finally {
     lock(false);
   }
+}
+
+function setLpSetupNote(text) {
+  const note = el("lp-setup-note");
+  if (!note) return;
+  note.textContent = text;
+  note.hidden = !text;
 }
 
 function pauseOrResumeQuiz() {
@@ -1271,7 +1359,12 @@ if (el("lp-restart-btn")) {
     refreshStudentSetupPreview();
   };
 }
-if (el("lp-skill-filter")) el("lp-skill-filter").onchange = refreshStudentSetupPreview;
+if (el("lp-skill-filter")) {
+  el("lp-skill-filter").onchange = () => {
+    setLpSetupNote("");
+    refreshStudentSetupPreview();
+  };
+}
 if (el("lp-student-id")) el("lp-student-id").onchange = refreshStudentSetupPreview;
 
 if (el("lp-next-btn")) {
@@ -1308,7 +1401,7 @@ if (el("lp-hint-btn")) {
       const prefix = hint.is_bottom_hint ? "Bottom-Out Hint: " : "Hint " + hint.hints_used + ": ";
       box.append(element("div", prefix + hint.hint_text));
       el("lp-hint-btn").textContent = "Hint (" + lpHintsRevealed + "/" + hint.hint_total + ")";
-      if (lpHintsRevealed >= hint.hint_total) el("lp-hint-btn").disabled = true;
+      if (lpHintsRevealed >= hint.hint_total) setSticky(el("lp-hint-btn"), true);
     } catch (error) {
       if (el("lp-feedback-line")) {
         el("lp-feedback-line").hidden = false;
@@ -1363,6 +1456,10 @@ if (el("lp-submit-btn")) {
         }),
       });
       latestInteractionId = res.interaction_id || null;
+      if (res.document_id && active.id !== res.document_id) {
+        const matchedBook = books.find(b => b.id === res.document_id);
+        if (matchedBook) select(matchedBook);
+      }
       latestFeaturesPayload = res.computed_features;
       latestTelemetryContext = {
         skill_name: res.skill_name,
@@ -1407,7 +1504,7 @@ if (el("lp-submit-btn")) {
             b.classList.remove("selected");
             b.classList.add("correct-solved");
           }
-          b.disabled = true;
+          setSticky(b, true);
         }
         el("lp-submit-btn").hidden = true;
         updateSessionBar();
@@ -1430,7 +1527,7 @@ if (el("lp-submit-btn")) {
           if (b.dataset.optValue === chosenAnswer) {
             b.classList.remove("selected");
             b.classList.add("wrong-tried");
-            b.disabled = true;
+            setSticky(b, true);
           }
         }
         lpSelectedAnswer = null;

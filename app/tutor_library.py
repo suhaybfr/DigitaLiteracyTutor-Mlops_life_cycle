@@ -33,6 +33,7 @@ class LibraryBook(BaseModel):
     pages: int
     pages_indexed: int
     chunks: int
+    generated_questions: int = 0
 
 
 def sanitize_pdf_filename(filename: str) -> str:
