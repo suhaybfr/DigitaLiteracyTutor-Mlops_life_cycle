@@ -183,6 +183,35 @@ flowchart LR
 - **Operator key kept, with better UX:** the console is on a public URL, so state-changing actions (simulate, retrain, promote, reset) still require `ADMIN_API_KEY`. Viewing is open; the key is asked for once, inline, only when an action returns 401, and lives only in that browser tab. The student app never asks.
 - **Charts** follow the data-viz method: validated categorical slots, one axis per chart, per-mark hover and keyboard tooltips, direct labels, and a table view for every chart.
 
+### Milestone 8 — Drift Detection Overhaul, Tool Benchmark & DagsHub Drift Runs
+- **One decision engine everywhere.**
+  - Evidently 0.7 was installed in CI (Python 3.11) but not in the serving image, so CI decided drift with Evidently's defaults while production used a SciPy KS fallback. The same data could be "drifted" in one environment and "clean" in the other.
+  - Every drift decision now runs through `src/drift_explain.feature_drift_test`. Evidently, when installed, only renders the richer HTML report.
+- **The right test per data type.** Kolmogorov–Smirnov for continuous features (effect = KS statistic) and chi-square for the 0/1 flags (`bottom_hint`, `is_rapid_guess`, `is_skill_unmapped`, effect = change in the share of 1s). KS is unreliable on binary data. A feature drifts only when p < 0.05 **and** the effect is ≥ 0.10, so very large windows can't flag trivial differences.
+- **Model-weighted alarm** (`DRIFT_ALARM_SHARE`, default 0.30): drifted features are weighted by the serving model's feature importances.
+  - Before, a real student answering the quiz normally tripped the alarm (4–6 of 11 features), because practice count, skill difficulty and response time differ from the ASSISTments training population. The model barely uses those features (about 5% of its weight).
+  - Now normal quiz usage scores about 22% of model weight ("minor shift"), while struggling students score about 83–91% (alarm).
+  - The retrain trigger, the console KPI, the new `data_drift_weighted_share` gauge, the Grafana dashboard and the `HighDataDriftDetected` rule all use the weighted share. Windows under 30 rows are flagged as indicative.
+- **Every drift check is logged to DagsHub** (`student_performance_monitoring`, run `drift_<check>`), off the request path, via the thread-safe `MlflowClient`. Each run holds:
+  - weighted and unweighted shares, plus per-feature effect / p-value / drifted metrics, which can be charted over time with DagsHub Compare;
+  - a per-feature training-vs-live distribution chart (`drift/feature_distributions.svg`);
+  - the HTML and JSON reports.
+- **Drift-tool benchmark** (`scripts/compare_drift_tools.py`, run `drift_tool_comparison` with charts, `verdict.md`, raw results and one child run per tool). Our engine is compared with Evidently `DataDriftPreset()` (defaults), PSI ≥ 0.2, normed Wasserstein ≥ 0.1, Jensen-Shannon ≥ 0.1 and our own tests without weighting.
+  - The setup: 5 labelled scenarios × 12 seeds against 2,000 real training rows, plus a drift-severity sweep and a sample-size sweep. Ground truth for "harmful" is whether the live model loses ≥ 5 points of F1 or struggling-student recall.
+
+  | Tool | Right call | False alarms (benign) | Detection (real shift) | Harmful-drift recall | ms/check |
+  |---|---|---|---|---|---|
+  | **Ours: KS/χ² + model-weighted** | **95%** | **12%** | 100% | 81% | 13 |
+  | Ours, unweighted | 80% | 50% | 100% | 100% | 12 |
+  | Evidently DataDriftPreset (defaults) | 78% | 50% | 97% | 98% | 115 |
+  | PSI ≥ 0.2 | 70% | 50% | 83% | 88% | 3 |
+  | Wasserstein (normed) ≥ 0.1 | 75% | 62% | 100% | 100% | 4 |
+  | Jensen-Shannon ≥ 0.1 | 80% | 50% | 100% | 100% | 3 |
+
+  - Every unweighted tool, Evidently included, wrongly alarms on 100% of "students answering normally" runs; the weighted engine alarms on 25%.
+  - The trade-off: it catches 81% of harmful windows rather than about 100%. Performance-drift monitoring on labelled rows covers that gap.
+  - Run it with `uv run --no-project --python 3.11 --with evidently ... python scripts/compare_drift_tools.py`, which needs no project dependency changes.
+
 ---
 
 ## 5. Verification & Quality Summary
