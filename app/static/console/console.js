@@ -456,14 +456,15 @@ el("check-quiz-btn").onclick = () => withBusy(el("check-quiz-btn"), async () => 
 
 el("ref-from-window-btn").onclick = async () => {
   const ok = await confirmAction("Use the current window as the drift reference?",
-    "Future traffic will be compared against these live students instead of the ASSISTments training data. " +
-    "Do this once you have 200+ rows of normal, real usage. Reset Window restores the training reference.",
+    "Future traffic will be compared against the representative rows of this window (real quiz answers + " +
+    "normal simulated students) instead of the ASSISTments training data. Struggling and drifted stress-test " +
+    "cohorts are never used. Needs 200+ such rows. Reset Window restores the training reference.",
     "Use as reference");
   if (!ok) return;
   await withBusy(el("ref-from-window-btn"), async () => {
     try {
       const r = await api("/telemetry/reference/from-window", { method: "POST" });
-      el("drift-status").textContent = r.message + " (" + r.reference_rows + " rows). New traffic starts a fresh window.";
+      el("drift-status").textContent = r.message + " New traffic starts a fresh window.";
       renderDrift(await loadSummary());
     } catch (err) {
       el("drift-status").textContent = err.message;

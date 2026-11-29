@@ -932,8 +932,10 @@ def _restore_operator_approved_model() -> None:
         return  # an explicitly configured model wins
     try:
         st = _get_latest_retrain_status(DRIFT_REPORTS_DIR)
+        # Any later status (a quiet 6-hourly check, a reference update, a pending candidate)
+        # carries the approved model forward; rollback / reset clear the URI.
         uri = st.get("active_artifact_uri")
-        if st.get("status") != "promoted" or not uri:
+        if not uri:
             return
         dest = REPO_ROOT / "models" / "retrained_champion.pkl"
         if not dest.exists():
@@ -944,7 +946,20 @@ def _restore_operator_approved_model() -> None:
         print(f"[WARN] Approved model restore skipped: {exc}", file=sys.stderr)
 
 
+def _restore_active_reference() -> None:
+    """After a restart, reuse the operator's drift reference instead of the training data."""
+    try:
+        from src.retrain import ensure_reference_local
+
+        drift_dir = Path(os.environ.get("DRIFT_REPORTS_DIR", str(DRIFT_REPORTS_DIR)))
+        if ensure_reference_local(drift_dir, _get_latest_retrain_status(drift_dir)):
+            print("[INFO] Restored the active drift reference", file=sys.stderr)
+    except Exception as exc:
+        print(f"[WARN] Drift reference restore skipped: {exc}", file=sys.stderr)
+
+
 _restore_operator_approved_model()
+_restore_active_reference()
 _sync_offline_champion_metrics()
 
 if _PROMETHEUS_AVAILABLE:
@@ -2295,17 +2310,44 @@ MANUAL_OUTCOME_SOURCES = ("tutor_xai", "tutor_ui")
 MIN_REAL_ATTEMPTS = 5
 
 
-def _real_attempts_only(df: pd.DataFrame) -> pd.DataFrame:
-    """Keep only genuine attempts (no source column => none are real)."""
+def _real_attempt_mask(df: pd.DataFrame) -> pd.Series:
+    """True for genuine attempts (no source column => none are real)."""
     if "source" not in df.columns:
-        return df.iloc[0:0]
+        return pd.Series(False, index=df.index)
     labelled = (
         df[TARGET_COL].isin([0, 1]) if TARGET_COL in df.columns else df["source"].isna()
     )
-    keep = df["source"].isin(REAL_ATTEMPT_SOURCES) | (
+    return df["source"].isin(REAL_ATTEMPT_SOURCES) | (
         df["source"].isin(MANUAL_OUTCOME_SOURCES) & labelled
     )
-    return df[keep].reset_index(drop=True)
+
+
+def _real_attempts_only(df: pd.DataFrame) -> pd.DataFrame:
+    return df[_real_attempt_mask(df)].reset_index(drop=True)
+
+
+# A drift reference defines "normal". Only genuine attempts and ordinary (normal-profile)
+# simulated traffic qualify: the struggling / drifted simulator cohorts are deliberate stress
+# tests, and a reference built from them makes normal students look drifted.
+NORMAL_TRAFFIC_SOURCES = ("simulator_normal",)
+
+
+def _reference_rows(window: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Representative rows of the window for a drift reference, plus what was excluded."""
+    if "source" not in window.columns:
+        return window.iloc[0:0], {"real_attempts": 0, "normal_simulated": 0,
+                                  "excluded_total": int(len(window)), "excluded": {}}
+    real = _real_attempt_mask(window)
+    normal = window["source"].isin(NORMAL_TRAFFIC_SOURCES)
+    keep = real | normal
+    excluded = window.loc[~keep, "source"].fillna("unknown").value_counts()
+    breakdown = {
+        "real_attempts": int(real.sum()),
+        "normal_simulated": int((normal & ~real).sum()),
+        "excluded_total": int((~keep).sum()),
+        "excluded": {str(k): int(v) for k, v in excluded.items()},
+    }
+    return window[keep].reset_index(drop=True), breakdown
 
 
 @app.post("/telemetry/check-drift", tags=["Monitoring"])
@@ -2408,15 +2450,30 @@ def set_reference_from_window(min_rows: int = 200):
         )
     watermark = int(status.get("watermark_rows", 0))
     window = load_live_interactions(labeled_only=False, since_row=watermark)
+    reference, breakdown = _reference_rows(window)
     min_rows = max(50, int(min_rows))
-    if len(window) < min_rows:
+    mix = (f"{breakdown['real_attempts']} real quiz answers + "
+           f"{breakdown['normal_simulated']} normal simulated students")
+    skipped = breakdown["excluded_total"]
+    skipped_txt = (f"; {skipped} stress-test or diagnostic rows excluded "
+                   f"({', '.join(f'{k}: {v}' for k, v in breakdown['excluded'].items())})"
+                   if skipped else "")
+    if len(reference) < min_rows:
         raise HTTPException(
             status_code=400,
-            detail=f"Need at least {min_rows} live rows in the window (currently {len(window)}).",
+            detail=(
+                f"Need at least {min_rows} representative rows to define 'normal' (found "
+                f"{len(reference)}: {mix}{skipped_txt}). Struggling and drifted simulator "
+                "cohorts are stress tests and never become the reference: add normal traffic "
+                "(+80 Normal students) or more real quiz answers."
+            ),
         )
-    cols = [c for c in [*FEATURE_COLS, TARGET_COL] if c in window.columns]
+    cols = [c for c in [*FEATURE_COLS, TARGET_COL] if c in reference.columns]
     drift_dir.mkdir(parents=True, exist_ok=True)
-    window[cols].to_csv(drift_dir / "active_reference.csv", index=False)
+    ref_csv = drift_dir / "active_reference.csv"
+    reference[cols].to_csv(ref_csv, index=False)
+    from src.retrain import persist_reference_csv
+
     total = int(get_live_buffer_stats(watermark_rows=watermark)["total_rows"])
     _write_status(
         status_path,
@@ -2426,15 +2483,20 @@ def set_reference_from_window(min_rows: int = 200):
             "status": "reference_updated",
             "watermark_rows": total,
             "reference_source": "live_window",
-            "reference_rows": int(len(window)),
+            "reference_rows": int(len(reference)),
+            "reference_breakdown": breakdown,
+            "reference_uri": persist_reference_csv(ref_csv),
         },
     )
     _sync_drift_and_retrain_metrics()
     request_grafana_push()
     return {
-        "reference_rows": int(len(window)),
+        "reference_rows": int(len(reference)),
+        "window_rows": int(len(window)),
+        "breakdown": breakdown,
         "window_starts_after_row": total,
-        "message": "Drift is now measured against your own users' recent traffic.",
+        "message": (f"Drift is now measured against {len(reference)} representative rows "
+                    f"({mix}){skipped_txt}."),
     }
 
 

@@ -390,12 +390,14 @@ Confirm everything is up before testing actions.
 | DagsHub | A new `drift_manual_window_check` run |
 
 #### C8 · Use this window as our reference 🔑
-**Do:** with 200+ rows of normal traffic (e.g. 3× C4), click **Use this window as our reference** → confirm. **Why:** from now on, drift means "different from our own users", not "different from the training data".
+**Do:** with 200+ rows of normal traffic (e.g. 3× C4), click **Use this window as our reference** → confirm. **Why:** from now on, drift means "different from our own users", not "different from the training data". Only **real quiz answers + normal simulated students** become the reference; the C5/C6 stress cohorts are always excluded, so it's safe to click after them.
 | Check | Expected |
 |---|---|
-| App | "Drift is now measured against your own users… (N rows)"; *Live rows* resets to 0 / total |
-| Supabase `Q4` | A new row `status = reference_updated` |
-| Then | Another C4 batch shows almost no drift. Reset Window (C12) restores the training reference |
+| App | "Drift is now measured against N representative rows (R real quiz answers + M normal simulated students; X stress-test or diagnostic rows excluded…)"; *Live rows* resets to 0 / total |
+| App (too few) | with fewer than 200 real + normal rows: a refusal naming what it found, and nothing changes |
+| Supabase `Q4` | A new row `status = reference_updated`; `payload->'reference_breakdown'` shows the mix |
+| Then | Another C4 batch shows almost no drift (it was 86 % before this fix, when stress cohorts leaked in). Reset Window (C12) restores the training reference |
+| After a restart | The reference survives: it's stored in Azure Blob (`drift_reference_<time>.csv`) and restored on start-up. The 6-hourly job uses it too |
 
 #### C9 · Retrain candidate 🔑 ⭐ (do C6 first)
 **Do:** **Retrain & approve → Retrain candidate**. **Why:** trains a new model on training data plus recent live data; it never goes live on its own.

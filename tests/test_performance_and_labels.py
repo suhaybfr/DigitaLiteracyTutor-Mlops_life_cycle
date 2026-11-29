@@ -124,7 +124,7 @@ def test_reference_from_window_requires_enough_rows_and_moves_window(quiz_client
     assert client.post("/telemetry/reference/from-window").status_code == 400
     batch = generate_simulated_batch("normal", 220, seed=3)
     batch = batch.assign(prediction=1, probability=0.8, needs_intervention=0,
-                         model_version="test", source="test")
+                         model_version="test", source="simulator_normal")
     append_interactions(batch.to_dict(orient="records"))
     res = client.post("/telemetry/reference/from-window")
     assert res.status_code == 200, res.text

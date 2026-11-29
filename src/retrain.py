@@ -93,6 +93,61 @@ def _load_previous_status(status_path: Path) -> dict[str, Any]:
         }
 
 
+# Lifecycle state every status write must keep. A status row is the *latest snapshot*:
+# whatever it omits is forgotten on the next read (window start, which approved model to
+# restore after a restart, which drift reference is active).
+PERSISTENT_STATUS_KEYS = (
+    "watermark_rows",
+    "active_artifact_path",
+    "active_artifact_uri",
+    "active_model_version",
+    "reference_source",
+    "reference_rows",
+    "reference_breakdown",
+    "reference_uri",
+)
+
+
+def _carry_forward(prev: dict[str, Any]) -> dict[str, Any]:
+    return {k: prev[k] for k in PERSISTENT_STATUS_KEYS if k in prev}
+
+
+def persist_reference_csv(path: Path) -> Optional[str]:
+    """Copy the active drift reference to Azure Blob; returns its URI (None when local-only).
+
+    Containers are ephemeral and the retrain job runs in a different container, so the
+    reference must live somewhere durable for restarts and the job to use it.
+    """
+    from src.artifact_store import ModelArtifactStore, is_azure_blob_configured
+
+    if not Path(path).exists() or not is_azure_blob_configured():
+        return None
+    try:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        return ModelArtifactStore().upload_model(
+            Path(path), blob_name=f"drift_reference_{stamp}.csv"
+        ).get("uri")
+    except Exception as exc:
+        print(f"[Retrain] Notice: drift reference not persisted ({exc})")
+        return None
+
+
+def ensure_reference_local(output_dir: Path, status: Optional[dict[str, Any]]) -> bool:
+    """Download the persisted drift reference when this container doesn't have it."""
+    from src.artifact_store import ModelArtifactStore
+
+    csv = Path(output_dir) / "active_reference.csv"
+    uri = (status or {}).get("reference_uri")
+    if csv.exists() or not uri:
+        return False
+    try:
+        ModelArtifactStore().download_model(uri, csv)
+        return True
+    except Exception as exc:
+        print(f"[Retrain] Notice: drift reference restore skipped ({exc})")
+        return False
+
+
 def _write_status(status_path: Path, payload: dict[str, Any]) -> Path:
     status_path.parent.mkdir(parents=True, exist_ok=True)
     status_path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
@@ -358,6 +413,7 @@ def retrain_cycle(
 
     # 3. Run 11-feature data + model drift detection against active reference
     active_ref_csv = output_dir / "active_reference.csv"
+    ensure_reference_local(output_dir, prev)
     default_champ_pkl = str(REPO_ROOT / "models" / "baseline_model.pkl")
     active_model_pkl = Path(prev.get("active_artifact_path", default_champ_pkl))
     if not active_model_pkl.is_absolute():
@@ -408,6 +464,7 @@ def retrain_cycle(
     if not should_retrain:
         status_payload = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            **_carry_forward(prev),
             "status": "skipped_no_drift",
             "retrained": False,
             "promoted": False,
@@ -431,6 +488,7 @@ def retrain_cycle(
     if use_dvc:
         if not _run_dvc_repro(stage=stage):
             status_payload = {
+                **_carry_forward(prev),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "status": "failed",
                 "retrained": False,
@@ -492,6 +550,7 @@ def retrain_cycle(
     gate = candidate_res["gate"]
     new_f1 = float(candidate_res["metrics"]["f1_score"])
     promoted = False
+    promoted_reference_uri: Optional[str] = None
     reg_result = None
     reload_result = None
     active_artifact = prev.get("active_artifact_path", "models/baseline_model.pkl")
@@ -595,6 +654,7 @@ def retrain_cycle(
                     n=min(len(ref_train_df), 2500), random_state=42 + promotions_total
                 )
             new_ref.to_csv(active_ref_csv, index=False)
+            promoted_reference_uri = persist_reference_csv(active_ref_csv)
             post_check_sample = new_ref.sample(
                 n=min(len(new_ref), 400), random_state=100 + promotions_total
             )
@@ -640,6 +700,7 @@ def retrain_cycle(
     )
 
     status_payload = {
+        **_carry_forward(prev),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "status": status,
         "retrained": True,
@@ -665,6 +726,13 @@ def retrain_cycle(
         "comparison": comparison,
         "pending_approval": pending_approval,
     }
+    if promoted:  # the reference was re-learned from the new cohort above
+        status_payload.update(
+            reference_source="adapted_after_promotion",
+            reference_rows=None,
+            reference_breakdown=None,
+            reference_uri=promoted_reference_uri,
+        )
     _write_status(status_file, status_payload)
 
     _page_on_retrain_outcome(
@@ -947,6 +1015,11 @@ def approve_pending_candidate(
         "pending_approval": None,
         "registry": reg_result,
         "registry_in_sync": registry_in_sync,
+        # _adapt_reference re-learned the reference from the approved cohort
+        "reference_source": "adapted_after_promotion",
+        "reference_rows": int(len(new_ref)),
+        "reference_breakdown": None,
+        "reference_uri": persist_reference_csv(output_dir / "active_reference.csv"),
     }
     _write_status(status_file, payload)
     _page_on_retrain_outcome(

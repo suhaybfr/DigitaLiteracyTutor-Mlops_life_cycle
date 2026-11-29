@@ -141,16 +141,23 @@ class ModelArtifactStore:
     def delete_non_baseline_models(self) -> list[str]:
         """Delete demo/retrained ``.pkl`` artifacts while strictly preserving baseline_model.pkl."""
         deleted: list[str] = []
+
+        def demo_artifact(name: str) -> bool:
+            # retrained / challenger models and persisted drift references
+            return (name.endswith(".pkl") and name != "baseline_model.pkl") or (
+                name.startswith("drift_reference_") and name.endswith(".csv")
+            )
+
         if self.connection_string:
             container = self._get_container_client()
             for blob in container.list_blobs():
-                if blob.name.endswith(".pkl") and blob.name != "baseline_model.pkl":
+                if demo_artifact(blob.name):
                     container.delete_blob(blob.name)
                     deleted.append(blob.name)
             return deleted
         if self.local_dir.exists():
-            for p in self.local_dir.glob("*.pkl"):
-                if p.name != "baseline_model.pkl":
+            for p in self.local_dir.iterdir():
+                if p.is_file() and demo_artifact(p.name):
                     p.unlink()
                     deleted.append(p.name)
         return deleted
