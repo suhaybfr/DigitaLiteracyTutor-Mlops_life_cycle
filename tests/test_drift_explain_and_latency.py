@@ -225,8 +225,12 @@ def test_model_comparison_endpoint_offline_uses_repo_reports(client):
 
 def test_console_is_served_with_lifecycle_pages_and_assets(client):
     html = client.get("/console/").text
-    for page in ("overview", "selection", "predict", "drift", "retrain", "latency"):
+    for page in ("overview", "predict", "drift", "retrain", "latency"):
         assert f'id="page-{page}"' in html
+    # Model-selection charts live in DagsHub; links go to the Experiments tab, not raw MLflow
+    assert 'id="page-selection"' not in html
+    assert "https://dagshub.com/suhaybfr/ML-ops/experiments" in html
+    assert "ML-ops.mlflow" not in html
     # Demo controls preserved (CLAUDE.md constraint 6)
     for label in ("Rollback to v2", "Reset Window", "Full Demo Reset"):
         assert label in html
@@ -259,3 +263,21 @@ def test_recommendation_flags_struggling_recall_tradeoff():
         {"live_holdout": {"champion": block(0.90, 0.70), "candidate": block(0.88, 0.60)}}
     )
     assert worse["decision"] == "reject"
+
+
+def test_comparison_svg_renders_valid_document():
+    import xml.dom.minidom
+
+    from src.comparison_svg import render_comparison_svg
+
+    assert render_comparison_svg({}) is None
+    block = {
+        "champion": {"f1_score": 0.96, "class0_recall": 0.84, "brier_score": 0.043, "n": 20000},
+        "candidate": {"f1_score": 0.97, "class0_recall": 0.80, "brier_score": 0.040, "n": 20000},
+    }
+    svg = render_comparison_svg(
+        {"champion_version": "v2", "candidate_version": "r3", "held_out": block,
+         "training_data": "synthetic"}
+    )
+    xml.dom.minidom.parseString(svg)
+    assert "Champion vs retrained candidate" in svg and "synthetic" in svg

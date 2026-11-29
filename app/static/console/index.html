@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MLOps Console · Digital Literacy Assistant</title>
-  <link rel="stylesheet" href="/console/assets/console.css?v=1">
-  <script defer src="/console/assets/charts.js?v=1"></script>
-  <script defer src="/console/assets/console.js?v=1"></script>
+  <link rel="stylesheet" href="/console/assets/console.css?v=3">
+  <script defer src="/console/assets/charts.js?v=3"></script>
+  <script defer src="/console/assets/console.js?v=3"></script>
 </head>
 <body>
   <header class="topbar">
@@ -19,7 +19,7 @@
       <button type="button" id="operator-badge" class="pill pill-btn" hidden>View only · Unlock</button>
       <a class="toplink" href="/tutor/" target="_blank" rel="noopener">Student app ↗</a>
       <a class="toplink" id="grafana-link" href="https://steadycandy2312.grafana.net/d/student-perf-mlops" target="_blank" rel="noopener">Grafana ↗</a>
-      <a class="toplink" href="https://dagshub.com/suhaybfr/ML-ops.mlflow" target="_blank" rel="noopener">DagsHub ↗</a>
+      <a class="toplink" href="https://dagshub.com/suhaybfr/ML-ops/experiments" target="_blank" rel="noopener">DagsHub experiments ↗</a>
       <a class="toplink" href="/docs" target="_blank" rel="noopener">API ↗</a>
     </div>
   </header>
@@ -28,11 +28,10 @@
     <nav class="sidenav" aria-label="MLOps lifecycle">
       <p class="nav-caption">Lifecycle</p>
       <button type="button" class="nav-item active" data-page="overview"><span class="nav-num">0</span>Overview</button>
-      <button type="button" class="nav-item" data-page="selection"><span class="nav-num">1</span>Model selection</button>
-      <button type="button" class="nav-item" data-page="predict"><span class="nav-num">2</span>Predict &amp; explain</button>
-      <button type="button" class="nav-item" data-page="drift"><span class="nav-num">3</span>Monitor drift</button>
-      <button type="button" class="nav-item" data-page="retrain"><span class="nav-num">4</span>Retrain &amp; approve<span id="nav-approval-dot" class="nav-dot" hidden></span></button>
-      <button type="button" class="nav-item" data-page="latency"><span class="nav-num">5</span>Latency</button>
+      <button type="button" class="nav-item" data-page="predict"><span class="nav-num">1</span>Predict &amp; explain</button>
+      <button type="button" class="nav-item" data-page="drift"><span class="nav-num">2</span>Monitor drift</button>
+      <button type="button" class="nav-item" data-page="retrain"><span class="nav-num">3</span>Retrain &amp; approve<span id="nav-approval-dot" class="nav-dot" hidden></span></button>
+      <button type="button" class="nav-item" data-page="latency"><span class="nav-num">4</span>Latency</button>
     </nav>
 
     <main class="content">
@@ -50,9 +49,9 @@
           <button type="button" class="btn btn-solid btn-sm" data-goto="retrain">Review now</button>
         </div>
         <ol class="lifecycle" id="lifecycle">
-          <li class="stage" data-goto="selection"><span class="stage-num">1</span><h3>Data &amp; features</h3><p class="stage-status" id="st-data">11 leakage-free features, versioned with DVC</p><span class="stage-link">Model selection →</span></li>
-          <li class="stage" data-goto="selection"><span class="stage-num">2</span><h3>Train &amp; select</h3><p class="stage-status" id="st-select">Comparing 3 models…</p><span class="stage-link">See the evidence →</span></li>
-          <li class="stage" data-goto="selection"><span class="stage-num">3</span><h3>Validate</h3><p class="stage-status" id="st-gate">42-check quality gate</p><span class="stage-link">Gate details →</span></li>
+          <li class="stage" data-href="https://dagshub.com/suhaybfr/ML-ops/experiments"><span class="stage-num">1</span><h3>Data &amp; features</h3><p class="stage-status" id="st-data">11 leakage-free features, versioned with DVC</p><span class="stage-link">DagsHub ↗</span></li>
+          <li class="stage" data-href="https://dagshub.com/suhaybfr/ML-ops/experiments"><span class="stage-num">2</span><h3>Train &amp; select</h3><p class="stage-status" id="st-select">Comparing 3 models…</p><span class="stage-link">Comparison charts in DagsHub ↗</span></li>
+          <li class="stage" data-href="https://dagshub.com/suhaybfr/ML-ops/experiments"><span class="stage-num">3</span><h3>Validate</h3><p class="stage-status" id="st-gate">42-check quality gate</p><span class="stage-link">Runs in DagsHub ↗</span></li>
           <li class="stage" data-goto="predict"><span class="stage-num">4</span><h3>Deploy &amp; serve</h3><p class="stage-status" id="st-deploy">Checking API…</p><span class="stage-link">Try a prediction →</span></li>
           <li class="stage" data-goto="drift"><span class="stage-num">5</span><h3>Monitor</h3><p class="stage-status" id="st-monitor">Checking drift…</p><span class="stage-link">Open drift →</span></li>
           <li class="stage" data-goto="retrain"><span class="stage-num">6</span><h3>Retrain &amp; approve</h3><p class="stage-status" id="st-retrain">No candidate</p><span class="stage-link">Open retraining →</span></li>
@@ -61,7 +60,7 @@
           <div class="card">
             <h2>Demo in five steps</h2>
             <ol class="steps-list">
-              <li><strong>Model selection:</strong> why Random Forest beat SVM and Logistic Regression.</li>
+              <li><strong>DagsHub experiments:</strong> open the <code>model_selection_comparison</code> run to show why Random Forest beat SVM and Logistic Regression.</li>
               <li><strong>Predict &amp; explain:</strong> score a struggling student and read the Shapley breakdown.</li>
               <li><strong>Monitor drift:</strong> send a Drifted cohort and read which features moved and why.</li>
               <li><strong>Retrain &amp; approve:</strong> train a candidate, compare it with the champion, then promote or reject it.</li>
@@ -78,48 +77,6 @@
               <dt>Uptime</dt><dd id="fact-uptime">—</dd>
             </dl>
           </div>
-        </div>
-      </section>
-
-      <!-- ============================ MODEL SELECTION ============================ -->
-      <section id="page-selection" class="page" hidden>
-        <div class="page-head">
-          <h1>Why Random Forest?</h1>
-          <p class="lead">Three model families were trained on the same 11 features and evaluated three ways: on a held-out test set, with 5-fold cross-validation, and across different test-split sizes.</p>
-          <p class="muted-sm" id="sel-source">Loading experiment results…</p>
-        </div>
-        <div class="card verdict" id="sel-verdict">
-          <h2 id="sel-verdict-title">Comparing…</h2>
-          <ul id="sel-reasons" class="reasons"></ul>
-        </div>
-        <div class="legend" id="sel-legend"></div>
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2>Held-out test set</h2>
-              <p class="muted-sm">Each row is one metric on its own zoomed scale (shown at both ends), so small but real gaps are visible. ★ marks the best model per metric.</p>
-            </div>
-          </div>
-          <div id="chart-holdout" class="chart"></div>
-          <details class="table-toggle"><summary>Show as table</summary><div id="table-holdout"></div></details>
-        </div>
-        <div class="grid-2">
-          <div class="card">
-            <h2>5-fold cross-validation</h2>
-            <p class="muted-sm">The dot is the mean, the whisker ±1 standard deviation. Short whiskers mean the result is stable, not a lucky split.</p>
-            <div id="chart-cv" class="chart"></div>
-            <details class="table-toggle"><summary>Show as table</summary><div id="table-cv"></div></details>
-          </div>
-          <div class="card">
-            <h2>Robustness across test-split sizes</h2>
-            <p class="muted-sm">F1 when 20%, 30% or 40% of the data is held out. A model that only wins at one split is not trustworthy.</p>
-            <div id="chart-splits" class="chart"></div>
-            <details class="table-toggle"><summary>Show as table</summary><div id="table-splits"></div></details>
-          </div>
-        </div>
-        <div class="card">
-          <h2>What each metric means</h2>
-          <dl class="glossary" id="sel-glossary"></dl>
         </div>
       </section>
 
@@ -276,18 +233,12 @@
             <strong id="cmp-reco-title"></strong>
             <ul id="cmp-reco-reasons" class="reasons"></ul>
           </div>
-          <div class="legend" id="cmp-legend"></div>
-          <div class="grid-2">
-            <div>
-              <h3 class="sub" id="cmp-live-title">New students (unseen 30% of the live window)</h3>
-              <div id="chart-cmp-live" class="chart"></div>
-            </div>
-            <div>
-              <h3 class="sub" id="cmp-held-title">Original held-out test set</h3>
-              <div id="chart-cmp-held" class="chart"></div>
-            </div>
+          <p class="banner banner-error" id="cmp-synthetic" hidden>This candidate was trained and tested on synthetic fallback data because the real train/test partitions were missing from the container. Its scores are not meaningful: reject it.</p>
+          <div id="table-cmp"></div>
+          <div class="actions">
+            <a class="btn btn-outline" id="cmp-chart-link" href="#" target="_blank" rel="noopener" hidden>Open DagsHub experiments ↗</a>
+            <span class="muted-sm">The champion-vs-candidate chart (<code>comparison/champion_vs_candidate.svg</code>) and metrics are logged on this candidate's run.</span>
           </div>
-          <details class="table-toggle"><summary>Show as table</summary><div id="table-cmp"></div></details>
           <div class="shadow-box" id="shadow-box" hidden>
             <h3 class="sub">Shadow traffic so far</h3>
             <p class="muted-sm">The candidate scores every live request in the background without affecting students. Send more traffic on the Monitor page to grow this sample.</p>

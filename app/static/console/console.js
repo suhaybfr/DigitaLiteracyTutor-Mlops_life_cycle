@@ -11,14 +11,6 @@ const pct = (v, d = 1) => (v === null || v === undefined ? "—" : (Number(v) * 
 const num = (v, d = 3) => (v === null || v === undefined ? "—" : Number(v).toFixed(d));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-const MODEL_SERIES = [
-  { key: "random_forest", label: "Random Forest", color: "var(--series-1)" },
-  { key: "svm_rbf", label: "SVM (RBF)", color: "var(--series-2)" },
-  { key: "logistic_regression", label: "Logistic Regression", color: "var(--series-3)" },
-];
-const CHAMP = { key: "champion", label: "Champion (serving now)", color: "var(--series-1)" };
-const CAND = { key: "candidate", label: "Retrained candidate", color: "var(--series-2)" };
-
 const state = { featureMeta: {}, comparison: null, health: null, summary: null, latencyTimer: null };
 
 // ---------------------------------------------------------------- API + operator key
@@ -114,7 +106,7 @@ async function withBusy(buttons, fn) {
 }
 
 // ---------------------------------------------------------------- navigation
-const PAGES = ["overview", "selection", "predict", "drift", "retrain", "latency"];
+const PAGES = ["overview", "predict", "drift", "retrain", "latency"];
 const LOADERS = {};
 
 function showPage(name) {
@@ -132,7 +124,9 @@ document.addEventListener("click", e => {
   const nav = e.target.closest("[data-page]");
   if (nav) return showPage(nav.dataset.page);
   const go = e.target.closest("[data-goto]");
-  if (go) showPage(go.dataset.goto);
+  if (go) return showPage(go.dataset.goto);
+  const ext = e.target.closest("[data-href]");
+  if (ext) window.open(ext.dataset.href, "_blank", "noopener");
 });
 
 // ---------------------------------------------------------------- shared loaders
@@ -204,68 +198,6 @@ LOADERS.overview = async () => {
     setStage("st-select", [{ t: "Random Forest", c: "ok" }, " wins " + wins + " of " + cmp.metrics.length + " metrics vs SVM and LogReg"]);
   } catch (_) {
     setStage("st-select", ["Comparison unavailable"]);
-  }
-};
-
-// ---------------------------------------------------------------- 1. model selection
-LOADERS.selection = async () => {
-  try {
-    const data = await loadComparison();
-    const byKey = Object.fromEntries(data.models.map(m => [m.key, m]));
-    el("sel-source").textContent = "Source: " + data.source_label + " · fetched " + new Date(data.fetched_at).toLocaleTimeString();
-    if (data.experiment_url) {
-      const a = make("a", " Open experiment ↗", "toplink");
-      a.href = data.experiment_url; a.target = "_blank"; a.rel = "noopener";
-      el("sel-source").append(a);
-    }
-    const winner = data.models.find(m => m.key === data.verdict.winner);
-    el("sel-verdict").classList.add("win");
-    el("sel-verdict-title").textContent =
-      (winner ? winner.label : "Random Forest") + " is the best model on " +
-      (data.verdict.wins[data.verdict.winner] || []).length + " of " + data.metrics.length + " metrics";
-    el("sel-reasons").replaceChildren(...data.verdict.reasons.map(r => make("li", r)));
-    Charts.legend(el("sel-legend"), MODEL_SERIES);
-
-    const fmtFor = k => (k === "brier_score" ? v => Number(v).toFixed(3) : v => Number(v).toFixed(3));
-    const rows = data.metrics.map(m => ({
-      label: m.label,
-      sub: m.higher_is_better ? "higher is better" : "lower is better",
-      higherIsBetter: m.higher_is_better,
-      fmt: fmtFor(m.key),
-      points: MODEL_SERIES.map(s => ({ series: s.key, value: byKey[s.key]?.holdout?.[m.key] ?? null })),
-    }));
-    Charts.dotRows(el("chart-holdout"), { rows, series: MODEL_SERIES });
-    Charts.table(el("table-holdout"), ["Metric", ...MODEL_SERIES.map(s => s.label)],
-      data.metrics.map(m => [m.label, ...MODEL_SERIES.map(s => num(byKey[s.key]?.holdout?.[m.key], 4))]));
-
-    const cvMetrics = ["f1_score", "roc_auc", "pr_auc", "mcc", "accuracy"];
-    const label = k => data.metrics.find(m => m.key === k)?.label || k;
-    Charts.dotRows(el("chart-cv"), {
-      showErr: true,
-      rowHeight: 52,
-      series: MODEL_SERIES,
-      rows: cvMetrics.map(k => ({
-        label: label(k), higherIsBetter: true, fmt: v => Number(v).toFixed(3),
-        points: MODEL_SERIES.map(s => ({ series: s.key, value: byKey[s.key]?.cv?.[k]?.mean ?? null, err: byKey[s.key]?.cv?.[k]?.std ?? 0 })),
-      })),
-    });
-    Charts.table(el("table-cv"), ["Metric", ...MODEL_SERIES.map(s => s.label)],
-      cvMetrics.map(k => [label(k), ...MODEL_SERIES.map(s => {
-        const c = byKey[s.key]?.cv?.[k];
-        return c ? num(c.mean, 4) + " ± " + num(c.std, 4) : "—";
-      })]));
-
-    const xs = [...new Set(data.models.flatMap(m => m.splits.map(sp => sp.test_size)))].sort();
-    Charts.lines(el("chart-splits"), {
-      xs, xFmt: x => Math.round(x * 100) + "% test", yFmt: v => Number(v).toFixed(3),
-      series: MODEL_SERIES.map(s => ({ ...s, values: xs.map(x => byKey[s.key]?.splits?.find(sp => sp.test_size === x)?.f1_score ?? null) })),
-    });
-    Charts.table(el("table-splits"), ["Test split", ...MODEL_SERIES.map(s => s.label)],
-      xs.map(x => [Math.round(x * 100) + "%", ...MODEL_SERIES.map(s => num(byKey[s.key]?.splits?.find(sp => sp.test_size === x)?.f1_score, 4))]));
-
-    el("sel-glossary").replaceChildren(...data.metrics.flatMap(m => [make("dt", m.label), make("dd", m.meaning)]));
-  } catch (err) {
-    showError("Could not load the model comparison: " + err.message);
   }
 };
 
@@ -571,33 +503,26 @@ function renderCandidate(cand) {
   box.className = "reco " + (reco.decision || "");
   el("cmp-reco-title").textContent = reco.headline || "";
   el("cmp-reco-reasons").replaceChildren(...(reco.reasons || []).map(r => make("li", r)));
-  Charts.legend(el("cmp-legend"), [CHAMP, CAND]);
-
-  const rowsFor = block => CMP_METRICS.map(m => ({
-    label: m.label, higherIsBetter: m.hib,
-    fmt: m.key === "brier_score" ? v => Number(v).toFixed(3) : v => (Number(v) * 100).toFixed(1) + "%",
-    a: block?.champion?.[m.key] ?? null, b: block?.candidate?.[m.key] ?? null,
-  }));
   const live = cmp.live_holdout;
-  el("cmp-live-title").textContent = live
-    ? "New students (unseen " + (live.candidate?.n ?? "") + " live rows)"
-    : "New students: needs 20+ labelled live rows";
-  if (live) Charts.dumbbell(el("chart-cmp-live"), { rows: rowsFor(live), aSeries: CHAMP, bSeries: CAND });
-  else el("chart-cmp-live").replaceChildren(make("p", "Send a Drifted cohort (step 1 on Monitor drift) before retraining to measure this.", "empty"));
-  el("cmp-held-title").textContent = "Original held-out test set (" + (cmp.held_out?.candidate?.n ?? "") + " rows)";
-  Charts.dumbbell(el("chart-cmp-held"), { rows: rowsFor(cmp.held_out), aSeries: CHAMP, bSeries: CAND });
-
+  el("cmp-synthetic").hidden = cmp.training_data !== "synthetic";
+  const link = el("cmp-chart-link");
+  link.hidden = false;
+  link.href = "https://dagshub.com/suhaybfr/ML-ops/experiments";
   const tableRows = [];
-  for (const [name, block] of [["New students", live], ["Held-out test", cmp.held_out]]) {
+  for (const [name, block] of [["New students (unseen live rows)", live], ["Original held-out test", cmp.held_out]]) {
     if (!block) continue;
     for (const m of CMP_METRICS) {
       const a = block.champion?.[m.key], b = block.candidate?.[m.key];
       const d = a === null || a === undefined || b === null || b === undefined ? null : b - a;
       const better = d === null || Math.abs(d) < 1e-9 ? null : m.hib ? d > 0 : d < 0;
-      tableRows.push([name, m.label, num(a, 4), num(b, 4), { text: d === null ? "—" : (d >= 0 ? "+" : "") + d.toFixed(4), cls: "num " + (better === null ? "" : better ? "up" : "down") }]);
+      const brier = m.key === "brier_score";
+      const show = v => (v === null || v === undefined ? "—" : brier ? num(v, 3) : pct(v));
+      const change = d === null ? "—" : (better === null ? "= " : better ? "▲ " : "▼ ") +
+        (d >= 0 ? "+" : "−") + (brier ? Math.abs(d).toFixed(3) : (Math.abs(d) * 100).toFixed(1) + " pts");
+      tableRows.push([name, m.label, show(a), show(b), { text: change, cls: "num " + (better === null ? "" : better ? "up" : "down") }]);
     }
   }
-  Charts.table(el("table-cmp"), ["Data", "Metric", "Champion", "Candidate", "Change"], tableRows);
+  Charts.table(el("table-cmp"), ["Evaluated on", "Metric", "Champion", "Candidate", "Change"], tableRows);
 
   const sh = cand.shadow || {};
   el("shadow-box").hidden = !sh.active;
