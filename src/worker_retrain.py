@@ -109,6 +109,8 @@ def execute_retrain_job(
         drift_threshold=drift_threshold,
         output_dir=drift_dir,
         status_path=drift_dir / "latest_status.json",
+        # Shadow deployments are human-in-the-loop: stage, compare, then operator approves
+        require_approval=deploy_as_shadow,
     )
 
     store = artifact_store or ModelArtifactStore()
@@ -119,7 +121,11 @@ def execute_retrain_job(
         else DEFAULT_CHALLENGER_PATH
     )
     if result.get("retrained") and candidate_pkl.exists():
-        version_tag = str(result.get("active_model_version") or "challenger")
+        version_tag = str(
+            (result.get("pending_approval") or {}).get("candidate_version")
+            or result.get("active_model_version")
+            or "challenger"
+        )
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         blob_name = f"{version_tag}_{stamp}.pkl"
         try:
@@ -137,7 +143,12 @@ def execute_retrain_job(
     result["artifact_upload"] = artifact_upload
 
     blob_uri = (artifact_upload or {}).get("uri")
-    version_label = str(result.get("active_model_version") or "random_forest_challenger")
+    pending = result.get("pending_approval") or {}
+    version_label = str(
+        pending.get("candidate_version")
+        or result.get("active_model_version")
+        or "random_forest_challenger"
+    )
 
     if result.get("retrained") and result.get("quality_gate_passed"):
         if deploy_as_shadow:

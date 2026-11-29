@@ -144,3 +144,118 @@ def test_latency_dashboard_is_valid_and_targets_route_metric():
     assert any("(GET|POST|PUT|DELETE)" in e for e in exprs)
     assert all(p.get("datasource", {}).get("uid") == "prometheus"
                for p in dash["panels"] if p["type"] != "row")
+
+
+def test_shadow_retrain_waits_for_operator_approval(client, tmp_path, monkeypatch):
+    """require_approval stages a candidate: nothing changes until approve; reject is a no-op."""
+    import json
+
+    from scripts.simulate_interactions import simulate_locally
+    from src.model_comparison import candidate_recommendation
+    from src.retrain import approve_pending_candidate, reject_pending_candidate, retrain_cycle
+
+    baseline = REPO_ROOT / "models" / "baseline_model.pkl"
+    if not baseline.exists():
+        return
+    import src.retrain as retrain_mod
+
+    # Synthetic data cannot clear the real 42-check gate; stub it as passed for this flow test
+    monkeypatch.setattr(
+        retrain_mod,
+        "validate_baseline_metrics",
+        lambda **kw: {"passed": True, "passed_checks": 42, "total_checks": 42, "failures": []},
+    )
+    live_csv = tmp_path / "live.csv"
+    monkeypatch.setenv("LIVE_INTERACTIONS_PATH", str(live_csv))
+    simulate_locally(
+        profile="drifted", rows=80, seed=21, model_path=str(baseline),
+        buffer_path=live_csv, run_drift=False, run_retrain=False,
+    )
+    drift_dir = tmp_path / "drift"
+    status_file = drift_dir / "latest_status.json"
+    challenger = tmp_path / "challenger.pkl"
+    kwargs = dict(
+        ref_path=str(tmp_path / "missing_train.csv"), cur_path=str(live_csv),
+        test_path=str(tmp_path / "missing_test.csv"), from_live=True, force=True,
+        register=False, output_dir=drift_dir, status_path=status_file,
+        challenger_path=challenger, promoted_path=tmp_path / "promoted.pkl",
+        tracking_uri=f"sqlite:///{tmp_path / 'm.db'}", experiment_name="approval_test",
+        require_approval=True,
+    )
+    res = retrain_cycle(**kwargs)
+    assert res["status"] == "awaiting_approval" and res["promoted"] is False
+    assert res["watermark_rows"] == 0  # live window untouched until approval
+    assert not (drift_dir / "active_reference.csv").exists()
+    comp = res["comparison"]
+    assert comp["held_out"]["champion"]["f1_score"] > 0
+    assert comp["held_out"]["candidate"]["f1_score"] > 0
+    assert comp["live_holdout"]["candidate"]["n"] == 24  # 30% of 80 labelled rows, unseen
+    assert candidate_recommendation(comp)["decision"] in {"promote", "reject", "neutral", "review"}
+
+    # Reject: status recorded, nothing else changes
+    rejected = reject_pending_candidate(status_path=status_file)
+    assert rejected["status"] == "rejected" and rejected["pending_approval"] is None
+    assert not (drift_dir / "active_reference.csv").exists()
+
+    # Stage again, then approve: reference adapts, watermark advances, version recorded
+    retrain_cycle(**kwargs)
+    approved = approve_pending_candidate(
+        output_dir=drift_dir, status_path=status_file, served_path=str(challenger),
+        artifact_uri="azure://models/candidate.pkl", register=False,
+    )
+    assert approved["status"] == "promoted" and approved["approved_by_operator"] is True
+    assert approved["watermark_rows"] == 80
+    assert approved["active_artifact_uri"] == "azure://models/candidate.pkl"
+    assert (drift_dir / "active_reference.csv").exists()
+    assert json.loads(status_file.read_text())["active_model_version"].startswith(
+        "random_forest_retrained"
+    )
+
+
+def test_model_comparison_endpoint_offline_uses_repo_reports(client):
+    data = client.get("/models/comparison").json()
+    assert data["source"] in {"repo_reports", "dagshub"}
+    keys = [m["key"] for m in data["models"]]
+    assert keys == ["random_forest", "svm_rbf", "logistic_regression"]
+    assert data["verdict"]["winner"] == "random_forest"
+    assert any("struggling" in r for r in data["verdict"]["reasons"])
+    cand = client.get("/models/candidate").json()
+    assert "recommendation" in cand and "shadow" in cand
+
+
+def test_console_is_served_with_lifecycle_pages_and_assets(client):
+    html = client.get("/console/").text
+    for page in ("overview", "selection", "predict", "drift", "retrain", "latency"):
+        assert f'id="page-{page}"' in html
+    # Demo controls preserved (CLAUDE.md constraint 6)
+    for label in ("Rollback to v2", "Reset Window", "Full Demo Reset"):
+        assert label in html
+    assert "Promote to production" in html and "Reject candidate" in html
+    for asset in ("console.css", "console.js", "charts.js"):
+        assert client.get(f"/console/assets/{asset}").status_code == 200
+    assert client.get("/console/assets/../main.py").status_code == 404
+    assert client.get("/console", follow_redirects=False).status_code in (302, 307)
+
+
+def test_recommendation_flags_struggling_recall_tradeoff():
+    from src.model_comparison import candidate_recommendation
+
+    def block(c0, f1):
+        return {"class0_recall": c0, "f1_score": f1, "brier_score": 0.1}
+
+    tradeoff = candidate_recommendation(
+        {
+            "live_holdout": {"champion": block(0.95, 0.50), "candidate": block(0.75, 0.70)},
+            "held_out": {"champion": block(0.84, 0.96), "candidate": block(0.85, 0.96)},
+        }
+    )
+    assert tradeoff["decision"] == "review" and "fewer struggling students" in tradeoff["headline"]
+
+    clear_win = candidate_recommendation(
+        {"live_holdout": {"champion": block(0.80, 0.50), "candidate": block(0.90, 0.70)}}
+    )
+    assert clear_win["decision"] == "promote"
+    worse = candidate_recommendation(
+        {"live_holdout": {"champion": block(0.90, 0.70), "candidate": block(0.88, 0.60)}}
+    )
+    assert worse["decision"] == "reject"

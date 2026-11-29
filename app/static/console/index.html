@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MLOps Console · Digital Literacy Assistant</title>
+  <link rel="stylesheet" href="/console/assets/console.css?v=1">
+  <script defer src="/console/assets/charts.js?v=1"></script>
+  <script defer src="/console/assets/console.js?v=1"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <strong>MLOps Console</strong>
+      <span class="muted-sm">Student performance model</span>
+    </div>
+    <div class="topbar-right">
+      <span class="pill mono" id="active-model" title="Model currently serving predictions">loading…</span>
+      <button type="button" id="operator-badge" class="pill pill-btn" hidden>View only · Unlock</button>
+      <a class="toplink" href="/tutor/" target="_blank" rel="noopener">Student app ↗</a>
+      <a class="toplink" id="grafana-link" href="https://steadycandy2312.grafana.net/d/student-perf-mlops" target="_blank" rel="noopener">Grafana ↗</a>
+      <a class="toplink" href="https://dagshub.com/suhaybfr/ML-ops.mlflow" target="_blank" rel="noopener">DagsHub ↗</a>
+      <a class="toplink" href="/docs" target="_blank" rel="noopener">API ↗</a>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="sidenav" aria-label="MLOps lifecycle">
+      <p class="nav-caption">Lifecycle</p>
+      <button type="button" class="nav-item active" data-page="overview"><span class="nav-num">0</span>Overview</button>
+      <button type="button" class="nav-item" data-page="selection"><span class="nav-num">1</span>Model selection</button>
+      <button type="button" class="nav-item" data-page="predict"><span class="nav-num">2</span>Predict &amp; explain</button>
+      <button type="button" class="nav-item" data-page="drift"><span class="nav-num">3</span>Monitor drift</button>
+      <button type="button" class="nav-item" data-page="retrain"><span class="nav-num">4</span>Retrain &amp; approve<span id="nav-approval-dot" class="nav-dot" hidden></span></button>
+      <button type="button" class="nav-item" data-page="latency"><span class="nav-num">5</span>Latency</button>
+    </nav>
+
+    <main class="content">
+      <p id="global-error" class="banner banner-error" role="alert" hidden></p>
+
+      <!-- ============================== OVERVIEW ============================== -->
+      <section id="page-overview" class="page">
+        <div class="page-head">
+          <h1>How this model gets to production, and stays good</h1>
+          <p class="lead">A Random Forest predicts whether a student's next attempt will succeed or needs tutor help. Each card is one stage of its lifecycle, with live status. Click one to open it.</p>
+        </div>
+        <div id="attention" class="banner banner-attention" hidden>
+          <strong id="attention-title"></strong>
+          <span id="attention-text"></span>
+          <button type="button" class="btn btn-solid btn-sm" data-goto="retrain">Review now</button>
+        </div>
+        <ol class="lifecycle" id="lifecycle">
+          <li class="stage" data-goto="selection"><span class="stage-num">1</span><h3>Data &amp; features</h3><p class="stage-status" id="st-data">11 leakage-free features, versioned with DVC</p><span class="stage-link">Model selection →</span></li>
+          <li class="stage" data-goto="selection"><span class="stage-num">2</span><h3>Train &amp; select</h3><p class="stage-status" id="st-select">Comparing 3 models…</p><span class="stage-link">See the evidence →</span></li>
+          <li class="stage" data-goto="selection"><span class="stage-num">3</span><h3>Validate</h3><p class="stage-status" id="st-gate">42-check quality gate</p><span class="stage-link">Gate details →</span></li>
+          <li class="stage" data-goto="predict"><span class="stage-num">4</span><h3>Deploy &amp; serve</h3><p class="stage-status" id="st-deploy">Checking API…</p><span class="stage-link">Try a prediction →</span></li>
+          <li class="stage" data-goto="drift"><span class="stage-num">5</span><h3>Monitor</h3><p class="stage-status" id="st-monitor">Checking drift…</p><span class="stage-link">Open drift →</span></li>
+          <li class="stage" data-goto="retrain"><span class="stage-num">6</span><h3>Retrain &amp; approve</h3><p class="stage-status" id="st-retrain">No candidate</p><span class="stage-link">Open retraining →</span></li>
+        </ol>
+        <div class="grid-2">
+          <div class="card">
+            <h2>Demo in five steps</h2>
+            <ol class="steps-list">
+              <li><strong>Model selection:</strong> why Random Forest beat SVM and Logistic Regression.</li>
+              <li><strong>Predict &amp; explain:</strong> score a struggling student and read the Shapley breakdown.</li>
+              <li><strong>Monitor drift:</strong> send a Drifted cohort and read which features moved and why.</li>
+              <li><strong>Retrain &amp; approve:</strong> train a candidate, compare it with the champion, then promote or reject it.</li>
+              <li><strong>Latency:</strong> run the probe to show live millisecond timings.</li>
+            </ol>
+          </div>
+          <div class="card">
+            <h2>System at a glance</h2>
+            <dl class="facts" id="facts">
+              <dt>Serving</dt><dd id="fact-serving">—</dd>
+              <dt>Storage</dt><dd id="fact-storage">—</dd>
+              <dt>Artifacts</dt><dd id="fact-artifacts">—</dd>
+              <dt>Alerts</dt><dd id="fact-alerts">—</dd>
+              <dt>Uptime</dt><dd id="fact-uptime">—</dd>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================ MODEL SELECTION ============================ -->
+      <section id="page-selection" class="page" hidden>
+        <div class="page-head">
+          <h1>Why Random Forest?</h1>
+          <p class="lead">Three model families were trained on the same 11 features and evaluated three ways: on a held-out test set, with 5-fold cross-validation, and across different test-split sizes.</p>
+          <p class="muted-sm" id="sel-source">Loading experiment results…</p>
+        </div>
+        <div class="card verdict" id="sel-verdict">
+          <h2 id="sel-verdict-title">Comparing…</h2>
+          <ul id="sel-reasons" class="reasons"></ul>
+        </div>
+        <div class="legend" id="sel-legend"></div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Held-out test set</h2>
+              <p class="muted-sm">Each row is one metric on its own zoomed scale (shown at both ends), so small but real gaps are visible. ★ marks the best model per metric.</p>
+            </div>
+          </div>
+          <div id="chart-holdout" class="chart"></div>
+          <details class="table-toggle"><summary>Show as table</summary><div id="table-holdout"></div></details>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h2>5-fold cross-validation</h2>
+            <p class="muted-sm">The dot is the mean, the whisker ±1 standard deviation. Short whiskers mean the result is stable, not a lucky split.</p>
+            <div id="chart-cv" class="chart"></div>
+            <details class="table-toggle"><summary>Show as table</summary><div id="table-cv"></div></details>
+          </div>
+          <div class="card">
+            <h2>Robustness across test-split sizes</h2>
+            <p class="muted-sm">F1 when 20%, 30% or 40% of the data is held out. A model that only wins at one split is not trustworthy.</p>
+            <div id="chart-splits" class="chart"></div>
+            <details class="table-toggle"><summary>Show as table</summary><div id="table-splits"></div></details>
+          </div>
+        </div>
+        <div class="card">
+          <h2>What each metric means</h2>
+          <dl class="glossary" id="sel-glossary"></dl>
+        </div>
+      </section>
+
+      <!-- ============================ PREDICT & EXPLAIN ============================ -->
+      <section id="page-predict" class="page" hidden>
+        <div class="page-head">
+          <h1>Predict &amp; explain one attempt</h1>
+          <p class="lead">Describe a student's attempt, score it with the live model, and see which features pushed the prediction up or down. Diagnostic only: nothing here is logged as live traffic.</p>
+        </div>
+        <div class="grid-predict">
+          <form id="predict-form" class="card" novalidate>
+            <div class="seg" role="group" aria-label="Presets">
+              <button type="button" class="seg-btn active" data-preset="struggling">Struggling</button>
+              <button type="button" class="seg-btn" data-preset="mastery">Mastery</button>
+              <button type="button" class="seg-btn" data-preset="rapid">Rapid guesser</button>
+            </div>
+            <div class="form-grid">
+              <label>Attempts on this problem<input id="f-attempts" type="number" min="1" max="50" step="1" value="5"></label>
+              <label>Hints opened<input id="f-hints" type="number" min="0" max="20" step="1" value="3"></label>
+              <label>Seconds to first answer<input id="f-rt" type="number" min="0.1" max="600" step="any" value="40"></label>
+              <label>Prior accuracy (0–1)<input id="f-acc" type="number" min="0" max="1" step="any" value="0.25"></label>
+              <label>Question pass rate (0–1)<input id="f-pdiff" type="number" min="0.01" max="0.99" step="any" value="0.28"></label>
+              <label>Skill pass rate (0–1)<input id="f-sdiff" type="number" min="0.01" max="0.99" step="any" value="0.38"></label>
+              <label>Times practised this skill<input id="f-opp" type="number" min="1" max="200" step="1" value="1"></label>
+              <label class="check"><input id="f-bottom" type="checkbox" checked> Revealed the final hint</label>
+            </div>
+            <button type="submit" class="btn btn-solid">Score this attempt</button>
+          </form>
+          <div class="card">
+            <div id="pred-empty" class="empty">Score an attempt to see the prediction and its explanation.</div>
+            <div id="pred-result" hidden>
+              <div class="pred-head">
+                <span class="status-tag" id="pred-tag">—</span>
+                <span class="pred-prob"><strong id="pred-prob">—</strong> chance the attempt succeeds</span>
+              </div>
+              <p id="pred-summary" class="muted"></p>
+              <h3 class="sub">What moved the prediction (Shapley attribution)</h3>
+              <p class="muted-sm" id="pred-equation"></p>
+              <div class="legend" id="shap-legend"></div>
+              <div id="chart-shap" class="chart"></div>
+              <details class="table-toggle"><summary>Show as table</summary><div id="table-shap"></div></details>
+            </div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h2>What the model relies on overall</h2>
+            <p class="muted-sm">Random Forest feature importance (mean decrease in impurity).</p>
+            <div id="chart-importance" class="chart"></div>
+          </div>
+          <div class="card">
+            <h2>Accuracy across student groups</h2>
+            <p class="muted-sm">Held-out performance per subgroup, checked by the quality gate so no group is badly served.</p>
+            <div id="table-slices"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================== DRIFT ============================== -->
+      <section id="page-drift" class="page" hidden>
+        <div class="page-head">
+          <h1>Is live data still like the training data?</h1>
+          <p class="lead">Drift means today's students no longer look like the students the model learned from. Send traffic, then read the verdict and the per-feature evidence.</p>
+        </div>
+        <div class="card verdict" id="drift-verdict" data-status="no_data">
+          <div class="verdict-top"><span class="status-tag" id="drift-badge">No check yet</span><span class="muted-sm" id="drift-meta"></span></div>
+          <h2 id="drift-headline">No drift check has run yet</h2>
+          <p id="drift-summary" class="muted"></p>
+          <ul id="drift-reasons" class="reasons"></ul>
+          <div class="next-row">
+            <span><strong>Next step:</strong> <span id="drift-next">Send a Normal batch, then a Drifted one.</span></span>
+            <button type="button" class="btn btn-solid btn-sm" id="drift-to-retrain" data-goto="retrain" hidden>Go to Retrain &amp; approve →</button>
+          </div>
+        </div>
+        <div class="kpis">
+          <div class="kpi"><span>Live rows (window / total)</span><strong id="k-rows">0 / 0</strong></div>
+          <div class="kpi"><span>Features drifted</span><strong id="k-drift">0 / 11</strong></div>
+          <div class="kpi"><span>Model accuracy on live data</span><strong id="k-acc">Not measured</strong></div>
+          <div class="kpi"><span>Retrains run</span><strong id="k-retrains">0</strong></div>
+        </div>
+        <div class="card">
+          <h2>Send student traffic</h2>
+          <p class="muted-sm">Each batch is scored by the live model and drift-checked against the training data automatically.</p>
+          <div class="actions">
+            <button type="button" class="btn btn-outline" data-sim="normal" data-count="80">+80 Normal students</button>
+            <button type="button" class="btn btn-outline" data-sim="struggling" data-count="80">+80 Struggling students</button>
+            <button type="button" class="btn btn-solid" data-sim="drifted" data-count="120">+120 Drifted cohort</button>
+            <button type="button" class="btn btn-ghost" id="check-quiz-btn" title="Drift-check real quiz attempts from the Student app (needs 5+)">Check real quiz attempts</button>
+          </div>
+          <p class="status-line" id="drift-status" aria-live="polite"></p>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>What changed, feature by feature</h2>
+              <p class="muted-sm" id="drift-caption">Most-shifted features first. Bars compare the training distribution (outline) with live traffic (solid).</p>
+            </div>
+            <div class="legend legend-inline"><span><i class="sw sw-ref"></i>Training</span><span><i class="sw sw-live"></i>Live</span></div>
+          </div>
+          <div id="feature-grid" class="feature-grid"><p class="empty">Send a batch to compare all 11 features.</p></div>
+          <details class="table-toggle">
+            <summary>How is drift measured?</summary>
+            <ul class="method">
+              <li><strong>Per feature:</strong> a two-sample Kolmogorov–Smirnov test compares live values with training values. The KS statistic goes from 0 (identical) to 1 (no overlap).</li>
+              <li><strong>Drifted feature:</strong> the difference is statistically real (p &lt; 0.05) <em>and</em> large enough to matter (KS ≥ 0.10, the red tick).</li>
+              <li><strong>Input drift:</strong> 30% or more of the 11 features drifted.</li>
+              <li><strong>Performance drift:</strong> F1 or struggling-student recall drops 5% or more on labelled live attempts.</li>
+            </ul>
+          </details>
+        </div>
+      </section>
+
+      <!-- ============================== RETRAIN ============================== -->
+      <section id="page-retrain" class="page" hidden>
+        <div class="page-head">
+          <h1>Retrain, compare, then decide</h1>
+          <p class="lead">A retrain never goes live on its own. The candidate must pass the 42-check quality gate, then you compare it with the model serving today and choose to promote or reject it.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>1 · Train a candidate</h2>
+              <p class="muted-sm" id="rt-context">Trains on the training data plus recent live students. 30% of the labelled live rows are held back so the comparison below is fair.</p>
+            </div>
+            <div class="champion-box">
+              <span class="muted-sm">Serving now</span>
+              <strong class="mono" id="rt-champion">—</strong>
+            </div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn btn-solid" id="retrain-btn">Retrain candidate</button>
+            <span class="muted-sm" id="retrain-hint"></span>
+          </div>
+          <ol class="progress" id="rt-progress" hidden>
+            <li data-step="queued">Queued</li>
+            <li data-step="training">Training on training + live data</li>
+            <li data-step="gate">42-check quality gate</li>
+            <li data-step="compare">Comparing with the serving model</li>
+            <li data-step="decide">Waiting for your decision</li>
+          </ol>
+          <p class="status-line" id="rt-status" aria-live="polite"></p>
+        </div>
+
+        <div class="card" id="cmp-card" hidden>
+          <div class="card-head">
+            <div>
+              <h2>2 · Compare candidate vs champion</h2>
+              <p class="muted-sm" id="cmp-sub"></p>
+            </div>
+            <span class="status-tag" id="cmp-state">—</span>
+          </div>
+          <div class="reco" id="cmp-reco">
+            <strong id="cmp-reco-title"></strong>
+            <ul id="cmp-reco-reasons" class="reasons"></ul>
+          </div>
+          <div class="legend" id="cmp-legend"></div>
+          <div class="grid-2">
+            <div>
+              <h3 class="sub" id="cmp-live-title">New students (unseen 30% of the live window)</h3>
+              <div id="chart-cmp-live" class="chart"></div>
+            </div>
+            <div>
+              <h3 class="sub" id="cmp-held-title">Original held-out test set</h3>
+              <div id="chart-cmp-held" class="chart"></div>
+            </div>
+          </div>
+          <details class="table-toggle"><summary>Show as table</summary><div id="table-cmp"></div></details>
+          <div class="shadow-box" id="shadow-box" hidden>
+            <h3 class="sub">Shadow traffic so far</h3>
+            <p class="muted-sm">The candidate scores every live request in the background without affecting students. Send more traffic on the Monitor page to grow this sample.</p>
+            <div class="kpis kpis-sm" id="shadow-kpis"></div>
+          </div>
+        </div>
+
+        <div class="decision-bar" id="decision-bar" hidden>
+          <div>
+            <strong>3 · Your decision</strong>
+            <span class="muted-sm" id="decision-text">Promote makes the candidate serve 100% of traffic with zero downtime. Reject discards it and changes nothing.</span>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn btn-outline" id="reject-btn">Reject candidate</button>
+            <button type="button" class="btn btn-solid" id="promote-btn">Promote to production</button>
+          </div>
+        </div>
+
+        <div class="card danger">
+          <h2>Undo &amp; reset</h2>
+          <p class="muted-sm">Baseline v2 (<code>models/baseline_model.pkl</code>) is never modified, so you can always return to it.</p>
+          <div class="actions">
+            <button type="button" class="btn btn-outline" id="rollback-btn">Rollback to v2</button>
+            <button type="button" class="btn btn-outline" id="reset-window-btn">Reset Window</button>
+            <button type="button" class="btn btn-danger" id="full-reset-btn">Full Demo Reset</button>
+          </div>
+          <p class="status-line" id="undo-status" aria-live="polite"></p>
+        </div>
+      </section>
+
+      <!-- ============================== LATENCY ============================== -->
+      <section id="page-latency" class="page" hidden>
+        <div class="page-head">
+          <h1>API latency</h1>
+          <p class="lead">Server-side time per request over the last 250 calls of each route. Refreshes every 2 seconds while open.</p>
+        </div>
+        <div class="card">
+          <div class="actions">
+            <button type="button" class="btn btn-solid" id="probe-btn">Run latency probe</button>
+            <span class="muted-sm" id="probe-status">Sends 30 read-only requests and compares server time with your browser's round trip.</span>
+            <a class="toplink push-right" id="grafana-latency-link" href="https://steadycandy2312.grafana.net/d/student-perf-latency" target="_blank" rel="noopener">Grafana latency dashboard ↗</a>
+          </div>
+          <div class="kpis" id="probe-results" hidden></div>
+        </div>
+        <div class="card">
+          <h2>Endpoints</h2>
+          <p class="muted-sm">The bar shows p95 against its target (the tick). Red means over target.</p>
+          <table class="table"><thead><tr><th>Endpoint</th><th>Calls</th><th>p50</th><th>p95</th><th>p99</th><th>p95 vs target</th></tr></thead><tbody id="lat-routes"><tr><td colspan="6" class="empty">No requests yet.</td></tr></tbody></table>
+        </div>
+        <div class="card">
+          <h2>Inside a request</h2>
+          <table class="table"><thead><tr><th>Stage</th><th>Calls</th><th>p50</th><th>p95</th><th>p99</th><th>p95 vs target</th></tr></thead><tbody id="lat-components"><tr><td colspan="6" class="empty">No samples yet.</td></tr></tbody></table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="key-dialog">
+    <form method="dialog" id="key-form">
+      <h2>Unlock operator actions</h2>
+      <p class="muted-sm">Viewing is open to everyone. Actions that change the system (send traffic, retrain, promote, reset) need the <code>ADMIN_API_KEY</code>, so visitors to this public URL can't break your demo. It's kept only in this browser tab.</p>
+      <input id="key-input" type="password" autocomplete="off" placeholder="ADMIN_API_KEY" required>
+      <p class="status-line error" id="key-error"></p>
+      <div class="actions end">
+        <button type="button" class="btn btn-outline" id="key-cancel">Cancel</button>
+        <button type="submit" class="btn btn-solid">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog">
+    <form method="dialog">
+      <h2 id="confirm-title">Are you sure?</h2>
+      <p class="muted" id="confirm-text"></p>
+      <div class="actions end">
+        <button type="button" class="btn btn-outline" id="confirm-no">Cancel</button>
+        <button type="submit" class="btn btn-solid" id="confirm-yes">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+</body>
+</html>

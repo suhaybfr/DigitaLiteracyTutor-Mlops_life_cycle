@@ -293,8 +293,15 @@ def retrain_cycle(
     reload_url: Optional[str] = None,
     tracking_uri: Optional[str] = None,
     experiment_name: str = EXPERIMENT_NAME,
+    require_approval: bool = False,
 ) -> dict[str, Any]:
-    """Execute self-contained drift-gated retraining, 42-check gate, promotion & hot-reload."""
+    """Execute self-contained drift-gated retraining, 42-check gate, promotion & hot-reload.
+
+    ``require_approval=True`` (Shadow / human-in-the-loop mode) only *stages* a candidate
+    that passes the 42-check gate: it is compared with the serving champion and left as
+    ``awaiting_approval``. Registry alias, drift reference, and watermark change only when
+    an operator calls :func:`approve_pending_candidate` (or nothing changes on reject).
+    """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     status_file = Path(status_path)
@@ -433,8 +440,14 @@ def retrain_cycle(
 
     # 5. Build combined training dataset (reference + upweighted labeled live/drifted rows)
     train_cols = list(ENGINEERED_FEATURES) + [TARGET_COL]
-    if len(cur_labeled_df) > 0 and all(c in cur_labeled_df.columns for c in train_cols):
-        live_slice = cur_labeled_df[train_cols]
+    live_holdout = pd.DataFrame()
+    train_live = cur_labeled_df
+    if len(cur_labeled_df) >= 20 and all(c in cur_labeled_df.columns for c in train_cols):
+        # Keep 30% of labelled live rows unseen so champion-vs-candidate is a fair test
+        live_holdout = cur_labeled_df.sample(frac=0.3, random_state=7)
+        train_live = cur_labeled_df.drop(index=live_holdout.index)
+    if len(train_live) > 0 and all(c in train_live.columns for c in train_cols):
+        live_slice = train_live[train_cols]
         # Upweight small live windows (~5% of training weight) so the new RF adapts to the cohort
         target_live_rows = min(max(len(live_slice), 4000), max(int(len(ref_train_df) * 0.06), 200))
         repeats = max(1, int(round(target_live_rows / max(len(live_slice), 1))))
@@ -477,29 +490,43 @@ def retrain_cycle(
     active_artifact = prev.get("active_artifact_path", "models/baseline_model.pkl")
     active_version = prev.get("active_model_version", "random_forest_baseline_v2")
     champ_f1: Optional[float] = None
+    candidate_version = f"random_forest_retrained_r{runs_total}"
+    comparison = _compare_champion_and_candidate(
+        champion_pkl=active_model_pkl,
+        champion_version=active_version,
+        candidate_model=candidate_res["model"],
+        candidate_version=candidate_version,
+        eval_test_df=eval_test_df,
+        live_holdout=live_holdout,
+    )
+    pending_approval: Optional[dict[str, Any]] = None
 
     if not gate["passed"]:
         gate_failures_total += 1
         status = "gate_failed"
     else:
-        # Check whether candidate improves on current champion (or matches under drift)
-        champion_pkl = REPO_ROOT / "models" / "baseline_model.pkl"
-        champ_f1 = 0.0
-        if champion_pkl.exists():
-            try:
-                champ_model = joblib.load(champion_pkl)
-                X_eval, y_eval = select_xy(eval_test_df)
-                c_pred = champ_model.predict(X_eval)
-                c_score = positive_scores(champ_model, X_eval)
-                champ_f1 = float(classification_metrics(y_eval, c_pred, c_score)["f1_score"])
-            except Exception:
-                champ_f1 = 0.0
+        # Check whether candidate improves on the *serving* champion (or matches under drift)
+        champ_f1 = float(
+            ((comparison.get("held_out") or {}).get("champion") or {}).get("f1_score", 0.0)
+        )
 
         # Promote if passes all 42 checks and beats/matches champion (within 0.005 when adapting)
         beats_or_adapts = (new_f1 >= champ_f1) or (
             (dataset_drifted or model_drift_detected or force) and new_f1 >= (champ_f1 - 0.005)
         )
-        if register and candidate_res["run_id"] and active_uri:
+        comparison["recommended"] = bool(beats_or_adapts)
+        if require_approval:
+            # Stage only: no registry alias, reference, or watermark changes until approved
+            status = "awaiting_approval"
+            pending_approval = {
+                "candidate_version": candidate_version,
+                "candidate_path": str(challenger_path),
+                "run_id": candidate_res["run_id"],
+                "tracking_uri": active_uri,
+                "recommended": bool(beats_or_adapts),
+                "staged_at": datetime.now(timezone.utc).isoformat(),
+            }
+        if not require_approval and register and candidate_res["run_id"] and active_uri:
             try:
                 reg_result = register_and_promote_champion(
                     model_name=model_name,
@@ -512,7 +539,7 @@ def retrain_cycle(
             except Exception as exc:
                 print(f"[Retrain] Notice: MLflow registry step skipped ({exc})")
 
-        if beats_or_adapts:
+        if beats_or_adapts and not require_approval:
             dest = Path(promoted_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(Path(challenger_path), dest)
@@ -567,8 +594,10 @@ def retrain_cycle(
                     )
                 except Exception as exc:
                     print(f"[Retrain] Notice: API hot-reload skipped ({exc})")
-        else:
+        elif not require_approval:
             status = "challenger_kept"
+            post_drift = None
+        else:
             post_drift = None
     if not gate["passed"]:
         post_drift = None
@@ -610,6 +639,9 @@ def retrain_cycle(
         "active_model_version": active_version,
         "new_run_id": candidate_res["run_id"],
         "reload_result": reload_result,
+        "active_artifact_uri": prev.get("active_artifact_uri") if not promoted else None,
+        "comparison": comparison,
+        "pending_approval": pending_approval,
     }
     _write_status(status_file, status_payload)
 
@@ -630,6 +662,197 @@ def retrain_cycle(
         "drift_summary": drift_summary,
         "registry": reg_result,
     }
+
+
+def _score_model(model: Any, df: pd.DataFrame) -> Optional[dict[str, float]]:
+    """Classification metrics + struggling-student recall + Brier score on a labelled frame."""
+    if model is None or df is None or len(df) < 5 or TARGET_COL not in df.columns:
+        return None
+    try:
+        import numpy as np
+
+        X, y = select_xy(df)
+        y_arr = np.asarray(y, dtype=int)
+        pred = model.predict(X)
+        score = positive_scores(model, X)
+        out = {k: round(float(v), 4) for k, v in classification_metrics(y, pred, score).items()}
+        neg = y_arr == 0
+        out["class0_recall"] = (
+            round(float(np.mean(np.asarray(pred)[neg] == 0)), 4) if neg.any() else None
+        )
+        if hasattr(model, "predict_proba"):
+            out["brier_score"] = round(float(np.mean((np.asarray(score) - y_arr) ** 2)), 4)
+        out["n"] = int(len(df))
+        return out
+    except Exception as exc:
+        print(f"[Retrain] Notice: comparison scoring skipped ({exc})")
+        return None
+
+
+def _compare_champion_and_candidate(
+    *,
+    champion_pkl: Path,
+    champion_version: str,
+    candidate_model: Any,
+    candidate_version: str,
+    eval_test_df: pd.DataFrame,
+    live_holdout: pd.DataFrame,
+) -> dict[str, Any]:
+    """Score the serving champion and the candidate on the *same* unseen data."""
+    try:
+        champion_model = joblib.load(champion_pkl)
+    except Exception:
+        champion_model = None
+    out: dict[str, Any] = {
+        "champion_version": champion_version,
+        "candidate_version": candidate_version,
+        "held_out": {
+            "label": "Original held-out test set (the job the model was built for)",
+            "champion": _score_model(champion_model, eval_test_df),
+            "candidate": _score_model(candidate_model, eval_test_df),
+        },
+    }
+    if live_holdout is not None and len(live_holdout) >= 5:
+        out["live_holdout"] = {
+            "label": "Unseen 30% of recent live students (the new cohort)",
+            "champion": _score_model(champion_model, live_holdout),
+            "candidate": _score_model(candidate_model, live_holdout),
+        }
+    return out
+
+
+def _adapt_reference(
+    output_dir: Path, ref_train_df: pd.DataFrame, cur_df: pd.DataFrame, seed: int
+) -> pd.DataFrame:
+    """Blend the newly learned cohort (88%) with the prior reference anchor (12%)."""
+    active_ref_csv = output_dir / "active_reference.csv"
+    ref_sample = pd.read_csv(active_ref_csv) if active_ref_csv.exists() else ref_train_df
+    eval_cols = [c for c in ref_sample.columns if c in cur_df.columns]
+    if len(cur_df) >= 5 and len(eval_cols) >= len(ENGINEERED_FEATURES):
+        n_cohort = min(len(cur_df), int(round(2500 * 0.88)))
+        n_anchor = max(1, int(round(n_cohort * 0.12 / 0.88)))
+        new_ref = pd.concat(
+            [
+                cur_df[eval_cols].sample(n=n_cohort, replace=False, random_state=42 + seed),
+                ref_sample[eval_cols].sample(
+                    n=n_anchor, replace=len(ref_sample) < n_anchor, random_state=42
+                ),
+            ],
+            ignore_index=True,
+        )
+    else:
+        new_ref = ref_train_df.sample(n=min(len(ref_train_df), 2500), random_state=42 + seed)
+    new_ref.to_csv(active_ref_csv, index=False)
+    return new_ref
+
+
+def approve_pending_candidate(
+    *,
+    output_dir: str | Path = REPO_ROOT / "reports" / "drift",
+    status_path: str | Path = DEFAULT_STATUS_PATH,
+    served_path: str,
+    artifact_uri: Optional[str] = None,
+    register: bool = True,
+) -> dict[str, Any]:
+    """Operator approved the staged candidate: registry, reference, watermark, status."""
+    output_dir = Path(output_dir)
+    status_file = Path(status_path)
+    prev = _load_previous_status(status_file)
+    pending = prev.get("pending_approval") or {}
+    if prev.get("status") != "awaiting_approval" or not pending:
+        raise ValueError("No retrained candidate is awaiting approval.")
+
+    version = str(pending.get("candidate_version") or "random_forest_retrained")
+    reg_result = None
+    if register and pending.get("run_id") and pending.get("tracking_uri"):
+        try:
+            reg_result = register_and_promote_champion(
+                model_name=REGISTRY_MODEL_NAME,
+                run_id=pending["run_id"],
+                experiment_name=EXPERIMENT_NAME,
+                tracking_uri=pending["tracking_uri"],
+                enforce_gate=True,
+                metrics_path=str(output_dir / "retrain_candidate_metrics.json"),
+            )
+            if (reg_result or {}).get("version"):
+                version = f"random_forest_retrained_v{reg_result['version']}"
+        except Exception as exc:
+            print(f"[Retrain] Notice: MLflow registry step skipped ({exc})")
+
+    all_live = load_live_interactions(labeled_only=False)
+    total_live = int(len(all_live))
+    watermark = int(prev.get("watermark_rows", 0))
+    window = load_live_interactions(labeled_only=True, since_row=min(watermark, total_live))
+    if len(window) < 5:
+        window = load_live_interactions(labeled_only=False, since_row=min(watermark, total_live))
+    ref_path = REPO_ROOT / "data" / "processed" / "train.csv"
+    ref_train_df = (
+        pd.read_csv(ref_path) if ref_path.exists() else generate_synthetic_baseline(1200, seed=42)
+    )
+    promotions_total = int(prev.get("retrain_promotions_total", 0)) + 1
+    new_ref = _adapt_reference(output_dir, ref_train_df, window, seed=promotions_total)
+    post_drift = run_full_monitoring(
+        reference_df=new_ref,
+        current_df=new_ref.sample(n=min(len(new_ref), 400), random_state=100 + promotions_total),
+        model_path=served_path if TARGET_COL in new_ref.columns else None,
+        output_dir=str(output_dir),
+        tag=f"post_retrain_r{promotions_total}",
+        log_to_mlflow=False,
+        alert=False,
+    )
+    payload = {
+        **prev,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": "promoted",
+        "promoted": True,
+        "approved_by_operator": True,
+        "retrain_promotions_total": promotions_total,
+        "watermark_rows": total_live,
+        "active_artifact_path": served_path,
+        "active_artifact_uri": artifact_uri,
+        "active_model_version": version,
+        "drift_share": round(float(post_drift.get("drift_share", 0.0)), 4),
+        "dataset_drifted": bool(post_drift.get("dataset_drifted", False)),
+        "pending_approval": None,
+        "registry": reg_result,
+    }
+    _write_status(status_file, payload)
+    _page_on_retrain_outcome(
+        status="promoted",
+        gate={
+            "passed_checks": prev.get("quality_gate_passed_checks", 42),
+            "total_checks": prev.get("quality_gate_total_checks", 42),
+        },
+        new_f1=float(prev.get("candidate_f1", 0.0)),
+        champ_f1=(((prev.get("comparison") or {}).get("held_out") or {}).get("champion") or {}).get(
+            "f1_score"
+        ),
+        active_version=version,
+        drift_share=float(prev.get("trigger_drift_share", 0.0)),
+        post_drift=post_drift,
+        failed_checks=[],
+    )
+    return payload
+
+
+def reject_pending_candidate(
+    *, status_path: str | Path = DEFAULT_STATUS_PATH, reason: str = "rejected_by_operator"
+) -> dict[str, Any]:
+    """Operator rejected the staged candidate: nothing else changes."""
+    status_file = Path(status_path)
+    prev = _load_previous_status(status_file)
+    if prev.get("status") != "awaiting_approval":
+        return prev
+    payload = {
+        **prev,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": "rejected",
+        "promoted": False,
+        "rejection_reason": reason,
+        "pending_approval": None,
+    }
+    _write_status(status_file, payload)
+    return payload
 
 
 def _page_on_retrain_outcome(
@@ -683,6 +906,20 @@ def _page_on_retrain_outcome(
                     fields={"Version": active_version},
                     background=False,
                 )
+        elif status == "awaiting_approval":
+            notify_alert(
+                title="Retrained model ready for your review",
+                message=(
+                    f"A candidate passed all {gate_txt} quality-gate checks and is running in "
+                    "Shadow mode (scoring live traffic, serving no one). It goes live only "
+                    "when you approve it in the console."
+                ),
+                severity="info",
+                fields=fields,
+                dedup_key="retrain_awaiting_approval",
+                action="In the console: Retrain & approve -> compare -> Promote or Reject.",
+                background=False,
+            )
         elif status == "gate_failed":
             if failed_checks:
                 fields["Failed checks"] = ", ".join(str(c) for c in failed_checks[:5])

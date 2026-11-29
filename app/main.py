@@ -126,6 +126,11 @@ if os.environ.get("ENABLE_TUTOR", "0") == "1":
         except ImportError:
             continue
 
+# Operator MLOps Console (always mounted; the student Study Room is ENABLE_TUTOR-gated)
+from app.console_ui import router as console_router  # noqa: E402
+
+app.include_router(console_router)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -138,6 +143,7 @@ _LATENCY_SKIP_PREFIXES = (
     "/latency",
     "/tutor/assets",
     "/assets",
+    "/console",
     "/docs",
     "/redoc",
     "/openapi",
@@ -887,6 +893,31 @@ try:
     get_model()
 except RuntimeError as exc:
     print(f"[WARN] {exc}", file=sys.stderr)
+
+
+def _restore_operator_approved_model() -> None:
+    """After a restart (scale-to-zero), serve the last operator-approved model again.
+
+    Containers are ephemeral, so the approved ``.pkl`` lives in Blob storage and its URI in
+    the persisted retrain status. Rollback / Full Demo Reset clear that URI.
+    """
+    if MLFLOW_MODEL_URI or Path(MODEL_PATH).resolve() != Path(DEFAULT_MODEL_PATH).resolve():
+        return  # an explicitly configured model wins
+    try:
+        st = _get_latest_retrain_status(DRIFT_REPORTS_DIR)
+        uri = st.get("active_artifact_uri")
+        if st.get("status") != "promoted" or not uri:
+            return
+        dest = REPO_ROOT / "models" / "retrained_champion.pkl"
+        if not dest.exists():
+            ModelArtifactStore().download_model(uri, dest)
+        reload_active_model(model_path=str(dest), version_label=st.get("active_model_version"))
+        print(f"[INFO] Restored approved model {st.get('active_model_version')}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[WARN] Approved model restore skipped: {exc}", file=sys.stderr)
+
+
+_restore_operator_approved_model()
 _sync_offline_champion_metrics()
 
 if _PROMETHEUS_AVAILABLE:
@@ -1281,10 +1312,13 @@ def deploy_shadow_model(
                 status_code=400,
                 detail="model_path must reference a .pkl file inside the project repository.",
             )
-        if not candidate.exists():
+        if candidate.exists():
+            resolved_path = candidate
+        elif not (artifact_uri and artifact_uri.strip()):
             raise HTTPException(status_code=404, detail=f"Shadow model not found: {candidate}")
-        resolved_path = candidate
-    elif artifact_uri and artifact_uri.strip():
+    if resolved_path is None and artifact_uri and artifact_uri.strip():
+        # The retrain worker runs in a separate container: its local path does not exist
+        # here, so pull the versioned artifact it uploaded to Blob storage instead.
         dest = REPO_ROOT / "models" / "challenger_model.pkl"
         try:
             resolved_path = ModelArtifactStore().download_model(artifact_uri.strip(), dest)
@@ -1293,7 +1327,7 @@ def deploy_shadow_model(
                 status_code=404,
                 detail=f"Failed to download shadow artifact '{artifact_uri}': {exc}",
             ) from exc
-    else:
+    elif resolved_path is None:
         default_chall = REPO_ROOT / "models" / "challenger_model.pkl"
         if not default_chall.exists():
             raise HTTPException(
@@ -1600,11 +1634,40 @@ def model_info():
 def reload_model(body: Optional[ModelReloadRequest] = None):
     """Zero-downtime model reload / promotion swap without container restart."""
     req = body or ModelReloadRequest()
-    return reload_active_model(
+    result = reload_active_model(
         model_path=req.model_path,
         mlflow_model_uri=req.mlflow_model_uri,
         version_label=req.version_label,
     )
+    if req.model_path and Path(req.model_path).name == Path(DEFAULT_MODEL_PATH).name:
+        _record_rollback_to_baseline()
+    return result
+
+
+def _record_rollback_to_baseline() -> None:
+    """Persist 'baseline is active' so a restarted container does not restore a retrain."""
+    from src.retrain import _write_status
+
+    drift_dir, status_path = _retrain_paths()
+    prev = _get_latest_retrain_status(drift_dir)
+    if not prev or (prev.get("active_artifact_uri") is None and not prev.get("promoted")):
+        return
+    try:
+        _write_status(
+            status_path,
+            {
+                **prev,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "status": "rolled_back",
+                "promoted": False,
+                "active_model_version": "random_forest_baseline_v2",
+                "active_artifact_path": "models/baseline_model.pkl",
+                "active_artifact_uri": None,
+                "pending_approval": None,
+            },
+        )
+    except Exception as exc:
+        print(f"[WARN] Could not record rollback: {exc}", file=sys.stderr)
 
 
 def _after_retrain_job() -> None:
@@ -1727,19 +1790,70 @@ def shadow_promote():
     except Exception as exc:
         mlflow_promotion = {"skipped": str(exc)}
 
+    shadow_uri = _shadow_artifact_uri
     clear_shadow_model()
+    approval = _finalize_operator_approval(str(dest), shadow_uri)
+    _sync_drift_and_retrain_metrics()
+    request_grafana_push()
     return {
         "status": "promoted_from_shadow",
         "shadow_snapshot": snapshot,
         "reload_result": reload_res,
         "mlflow_promotion": mlflow_promotion,
+        "approval": approval,
     }
+
+
+def _retrain_paths() -> tuple[Path, Path]:
+    drift_dir = Path(os.environ.get("DRIFT_REPORTS_DIR", str(DRIFT_REPORTS_DIR)))
+    return drift_dir, drift_dir / "latest_status.json"
+
+
+def _finalize_operator_approval(served_path: str, artifact_uri: Optional[str]) -> dict[str, Any]:
+    """If a staged retrain awaits approval, record it as the durable champion."""
+    from src.retrain import approve_pending_candidate
+
+    drift_dir, status_path = _retrain_paths()
+    if _get_latest_retrain_status(drift_dir).get("status") != "awaiting_approval":
+        return {"finalized": False, "reason": "no_pending_candidate"}
+    uri = artifact_uri
+    if not uri and is_azure_blob_configured():
+        try:  # make the approved model durable across container restarts
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            uri = ModelArtifactStore().upload_model(
+                Path(served_path), blob_name=f"approved_{stamp}.pkl"
+            ).get("uri")
+        except Exception as exc:
+            print(f"[WARN] Approved model upload skipped: {exc}", file=sys.stderr)
+    try:
+        doc = approve_pending_candidate(
+            output_dir=drift_dir, status_path=status_path, served_path=served_path, artifact_uri=uri
+        )
+    except Exception as exc:
+        return {"finalized": False, "error": f"{type(exc).__name__}: {exc}"}
+    global _model_version
+    _model_version = doc.get("active_model_version", _model_version)
+    if _PROMETHEUS_AVAILABLE:
+        _set_active_model_info_metric(_model_version, _model, _model_source)
+    return {"finalized": True, "active_model_version": doc.get("active_model_version")}
 
 
 @app.post("/model/shadow/clear", tags=["Model"], dependencies=[Depends(require_admin_api_key)])
 def shadow_clear():
-    """Disable Shadow Challenger Mode without altering the active Champion."""
-    return clear_shadow_model()
+    """Disable Shadow Challenger Mode (rejects a staged candidate) without altering the Champion."""
+    from src.retrain import reject_pending_candidate
+
+    out = clear_shadow_model()
+    _, status_path = _retrain_paths()
+    try:
+        rejected = reject_pending_candidate(status_path=status_path)
+        out["rejected"] = rejected.get("status") == "rejected"
+    except Exception as exc:
+        out["rejected"] = False
+        out["reject_error"] = str(exc)
+    _sync_drift_and_retrain_metrics()
+    request_grafana_push()
+    return out
 
 
 _SHAPLEY_N_PERMS = 24
@@ -1883,6 +1997,40 @@ def _warmup_latency_gauges() -> None:
 
 
 _warmup_latency_gauges()
+
+
+@app.get("/models/comparison", tags=["Model"])
+def models_comparison(refresh: bool = False):
+    """RF vs SVM vs LogReg evidence from DagsHub MLflow (repo reports as fallback)."""
+    from src.model_comparison import get_model_comparison
+
+    return get_model_comparison(force_refresh=refresh)
+
+
+@app.get("/models/candidate", tags=["Model"])
+def candidate_comparison():
+    """Serving champion vs latest retrained candidate, with an approve/reject recommendation."""
+    from src.model_comparison import candidate_recommendation
+
+    drift_dir, _ = _retrain_paths()
+    st = _get_latest_retrain_status(drift_dir)
+    comparison = st.get("comparison")
+    return {
+        "status": st.get("status", "idle"),
+        "awaiting_approval": st.get("status") == "awaiting_approval",
+        "active_model_version": _model_version,
+        "timestamp": st.get("timestamp"),
+        "comparison": comparison,
+        "pending": st.get("pending_approval"),
+        "gate": {
+            "passed": st.get("quality_gate_passed"),
+            "passed_checks": st.get("quality_gate_passed_checks"),
+            "total_checks": st.get("quality_gate_total_checks"),
+        },
+        "trigger_drift_share": st.get("trigger_drift_share"),
+        "shadow": get_shadow_status(),
+        "recommendation": candidate_recommendation(comparison),
+    }
 
 
 @app.get("/latency/summary", tags=["Monitoring"])
