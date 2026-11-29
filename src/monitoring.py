@@ -745,10 +745,18 @@ def _log_drift_report_charts(client: Any, run_id: str, summary: dict) -> None:
     """Dark report page + per-feature distribution / trend charts (best effort)."""
     try:
         from src.drift_charts import distribution_svg, render_drift_report_html, trend_svg
+        from src.interactive_charts import drift_page
 
-        page = render_drift_report_html(summary)
-        if page:
-            client.log_text(run_id, page, "drift/drift_report.html")
+        static = render_drift_report_html(summary)
+        try:
+            page = drift_page(summary)  # interactive (Plotly), Evidently-style
+        except Exception as exc:
+            print(f"[Monitoring] Interactive drift page skipped: {exc}")
+            page = None
+        if page or static:
+            client.log_text(run_id, page or static, "drift/drift_report.html")
+        if page and static:
+            client.log_text(run_id, static, "drift/drift_report_static.html")
         for feat, d in (summary.get("feature_details") or {}).items():
             dist = distribution_svg(feat, d, "perc")
             if dist:

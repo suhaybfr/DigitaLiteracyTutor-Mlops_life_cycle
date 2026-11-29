@@ -511,6 +511,16 @@ def retrain_cycle(
         comparison["mlflow_run_url"] = _log_comparison_to_mlflow(
             candidate_res["run_id"], active_uri, comparison
         )
+        _log_interactive_comparison(
+            run_id=candidate_res["run_id"],
+            tracking_uri=active_uri,
+            champion_pkl=active_model_pkl,
+            champion_version=active_version,
+            candidate_model=candidate_res["model"],
+            eval_test_df=eval_test_df,
+            live_holdout=live_holdout,
+            synthetic=not real_data,
+        )
     pending_approval: Optional[dict[str, Any]] = None
 
     if not gate["passed"]:
@@ -731,6 +741,75 @@ def _compare_champion_and_candidate(
             "candidate": _score_model(candidate_model, live_holdout),
         }
     return out
+
+
+def interactive_comparison_html(
+    *,
+    champion_model: Any,
+    champion_version: str,
+    candidate_model: Any,
+    candidate_label: str,
+    datasets: list[tuple[str, pd.DataFrame]],
+    note: str = "",
+) -> Optional[str]:
+    """Interactive champion (grey) vs candidate (red) dashboard on the same labelled rows."""
+    from src.interactive_charts import model_comparison_page, model_entry, rf_importances
+
+    blocks = []
+    for label, df in datasets:
+        if df is None or len(df) < 20 or TARGET_COL not in df.columns:
+            continue
+        X, y = select_xy(df)
+        if y.nunique() < 2:
+            continue
+        blocks.append((label, y.to_numpy(), [
+            model_entry(f"Champion · {champion_version}", champion_model, X, "#8c8c8c"),
+            model_entry(f"Candidate · {candidate_label}", candidate_model, X, "#ed0400"),
+        ]))
+    if not blocks:
+        return None
+    return model_comparison_page(
+        "Champion vs retrained candidate",
+        "Both models scored on exactly the same rows. Approve when the candidate wins on new "
+        "students without losing much on the original test set.",
+        blocks,
+        importances=rf_importances(candidate_model, ENGINEERED_FEATURES),
+        note=note,
+    )
+
+
+def _log_interactive_comparison(
+    *,
+    run_id: str,
+    tracking_uri: str,
+    champion_pkl: Path,
+    champion_version: str,
+    candidate_model: Any,
+    eval_test_df: pd.DataFrame,
+    live_holdout: pd.DataFrame,
+    synthetic: bool = False,
+) -> None:
+    """Attach ``comparison/interactive_comparison.html`` to the candidate's run (best effort)."""
+    try:
+        from mlflow.tracking import MlflowClient
+
+        champion_model = joblib.load(champion_pkl)
+        page = interactive_comparison_html(
+            champion_model=champion_model,
+            champion_version=champion_version,
+            candidate_model=candidate_model,
+            candidate_label="this run",
+            datasets=[("New students (unseen 30% of the live window)", live_holdout),
+                      ("Original held-out test set", eval_test_df)],
+            note=("<b>Synthetic training data:</b> this candidate was trained on a synthetic "
+                  "top-up, so treat it as a demo only." if synthetic else ""),
+        )
+        if page:
+            MlflowClient(tracking_uri=tracking_uri).log_text(
+                run_id, page, "comparison/interactive_comparison.html"
+            )
+    except Exception as exc:
+        print(f"[Retrain] Notice: interactive comparison skipped ({exc})")
 
 
 def _log_comparison_to_mlflow(
