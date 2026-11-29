@@ -1,6 +1,6 @@
 # Milestone 5 — Production Cloud Cutover Guide
 
-This guide covers deploying the full **AI-Based Digital Literacy Assistant** to **Azure Container Apps** (using Azure for Students credits), wiring **GitHub Actions CD**, connecting **Grafana Cloud**, enabling **Discord / Email alert paging**, and attaching a **Cloudflare custom domain**.
+This guide covers deploying the full **AI-Based Digital Literacy Assistant** to **Azure Container Apps** (using Azure for Students credits), wiring **GitHub Actions CD**, connecting **Grafana Cloud**, enabling **Gmail alert paging**, and attaching a **Cloudflare custom domain**.
 
 ---
 
@@ -37,23 +37,33 @@ On every push to `main`, the 6th CI job (`deploy-azure`) will automatically roll
 
 ---
 
-## 3. Connect Grafana Cloud + Discord / Email Alert Paging
+## 3. Connect Grafana Cloud + Gmail Alert Paging
 
-### A. Live Discord Webhook Paging (Direct from App & Retrain Worker)
-1. In Discord: **Server Settings → Integrations → Webhooks → New Webhook** → copy the URL.
-2. Add `ALERT_WEBHOOK_URL=https://discord.com/api/webhooks/...` to `.env` (and re-run `./infra/deploy_azure.sh`).
+### A. Gmail SMTP Paging (Direct from App & Retrain Worker)
+1. Create a Gmail **App Password** (Google Account → Security → 2-Step Verification → App passwords).
+2. Add to `.env` (then re-run `./infra/deploy_azure.sh`):
+   ```bash
+   SMTP_HOST=smtp.gmail.com
+   SMTP_PORT=465
+   SMTP_USER=<sender@gmail.com>
+   SMTP_PASSWORD=<16-char app password>
+   ALERT_EMAIL_TO=<on-call inbox>
+   ```
 3. Test live paging immediately:
    ```bash
    curl -s -X POST "https://<your-aca-fqdn>/alerts/test" \
      -H "X-API-Key: <ADMIN_API_KEY>" | python3 -m json.tool
    ```
-   Drift detections (`dataset_drifted` / `model_drift_detected`), quality-gate failures, and model promotions now page Discord automatically!
+   Drift episodes, quality-gate failures, retrain crashes and model promotions are emailed automatically.
+   Repeats of the same incident are deduplicated for `ALERT_COOLDOWN_SECONDS` (default 1800), escalations
+   page immediately, and one "Resolved" email is sent when drift clears. `GET /alerts/status` lists active
+   incidents. (A generic JSON webhook via `ALERT_WEBHOOK_URL` remains optional and is off when unset.)
 
 ### B. Grafana Cloud Dashboard & Prometheus Scraping
 1. Sign up for the **Grafana Cloud Free Tier** (`grafana.com`).
 2. Import **`monitoring/grafana/dashboards/mlops_dashboard.json`** into Grafana Cloud (**Dashboards → New → Import**).
 3. Scrape `https://<your-aca-fqdn>/metrics` using **Grafana Cloud Metrics Endpoint** or Grafana Alloy with **`monitoring/grafana-cloud/alloy-config.river`** (passing `Authorization: Bearer <ADMIN_API_KEY>`).
-4. In Grafana Cloud **Alerting → Contact points**, add your **Discord Webhook** and/or **Email** and import the 9 rules from **`monitoring/prometheus/alert_rules.yml`**.
+4. In Grafana Cloud **Alerting → Contact points**, add your **Email** contact point and import the 10 rules from **`monitoring/prometheus/alert_rules.yml`**.
 
 ---
 

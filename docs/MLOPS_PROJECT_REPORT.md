@@ -127,6 +127,31 @@ flowchart LR
   - App-level Discord Embed + formatted HTML Gmail SMTP alerts on drift detection, quality-gate failure, and model promotion.
   - 6 Grafana Cloud Alert Rules (`APIDown`, `HighDataDriftDetected`, `ModelPerformanceDegraded`, `QualityGateFailed`, `SlowPredictions`, `TutorEndpointErrors`) routed to the combined `MLOps Alerts` Contact Point (Discord + Gmail) with `noDataState: OK`.
 
+### Milestone 6 — Instant PDF Quizzes, Low-Latency Serving & Production Hardening
+- **Upload → instant quiz → grounded tutor (`src/pdf_quiz_generator.py`):** Every uploaded course PDF gets a 4-question MCQ quiz (2 progressive Socratic hints + a concept-level bottom-out hint per item) framed by `gemini-flash-lite-latest`, available from **Practice Quiz** in the Course Library.
+  - The excerpt samples **every page evenly** (not just the first 14k characters), and the prompt treats the PDF as untrusted data, which blocks embedded prompt injection.
+  - Hints that quote the correct option are rejected and replaced. Options are **deterministically shuffled**, removing the LLM's tendency to put the answer in slot A.
+  - Re-uploading the same PDF (same SHA-256 id) reuses its quiz with no second LLM call. Deleting a PDF or running Full Demo Reset removes its quiz items. Quiz counts survive page reloads.
+  - Failures are non-fatal (the upload still succeeds) and the Gemini call has a 30 s timeout (`PDF_QUIZ_TIMEOUT_SECONDS`).
+- **Latency (single-pass RF scoring, precomputed Shapley permutations, 45 s assessment-item cache, async Postgres telemetry):** `/predict` and `/predict/explain` run in 9–20 ms, down from ~2.5 s. Rolling `service_latency_ms{component,quantile}` gauges feed Grafana panels in milliseconds.
+- **Persistent `psycopg` connection pool:** Removes the ~2.1 s TLS handshake per query (2.4 s → 276 ms).
+  - Connections idle > 30 s get a `SELECT 1` liveness probe, and connections idle > 5 min are discarded, so Supabase dropping an idle session no longer fails the next request.
+  - Aborted (`INERROR`) transactions are rolled back before a connection is reused.
+  - PDF-quiz cleanup `LIKE` patterns now escape `_`, which is a SQL wildcard.
+- **Read-after-write consistency for async telemetry:** Drift checks, `/telemetry/simulate`, feedback labelling, retrain triggers and Full Demo Reset flush pending background writes first. A drift check can no longer miss the batch it just scored, and a reset can no longer be repopulated by an in-flight write.
+- **Smart alerting (`src/alerts.py`):**
+  - Drift, gate-failure and crash alerts are **deduplicated per incident** (`ALERT_COOLDOWN_SECONDS`, default 30 min). A severity escalation (warning → critical) pages immediately and reports the suppressed repeat count, and a single **Resolved** notice goes out when drift clears (or when a promoted retrain fixes it).
+  - Previously every simulator batch and every retrain re-check sent a page. Post-retrain verification checks no longer page at all.
+  - Alerts are dispatched off the request path. Templates now carry a clear title, a **Next step** line, top drifted features, F1 deltas, and Grafana / console deep links (`GRAFANA_URL`, `PUBLIC_BASE_URL`).
+  - Paging is now **Gmail SMTP only**: the Discord webhook was retired and removed from `.env` and from the Azure app and job secrets. The webhook code path stays as an optional, off-by-default generic channel, and its errors never echo the webhook URL.
+  - `GET /alerts/status` lists active deduplicated incidents. The new `alert_notifications_total{severity,outcome}` metric and the `AlertDeliveryFailing` Prometheus rule catch a broken paging channel.
+- **Retrain worker:** Async retrains are **single-flight**: a second trigger returns the in-flight job instead of racing it on the same artifacts. A crashed job (async or the scheduled Azure Job) pages a critical alert.
+- **Study Room UX:**
+  - Answered options and exhausted hint buttons stay disabled through busy-state toggles (previously a student could resubmit an already-wrong option).
+  - Quizzes have clear empty and error states. PDF items show their filename instead of an internal skill id.
+  - Deleting a PDF mid-quiz returns the quiz to setup. The "ease" label is now "typical pass rate".
+- **Grafana dashboard:** New panels for alert deliveries vs. deduplicated repeats, PDF quiz questions framed, RAG median top similarity, and Gemini token usage. The Grafana pusher now logs push failures and recoveries.
+
 ---
 
 ## 5. Verification & Quality Summary
@@ -134,7 +159,7 @@ flowchart LR
 | Verification Suite | Scope | Result |
 |---|---|---|
 | **Code Quality (`flake8`)** | `app/`, `src/`, `scripts/`, `tests/` | **0 errors** |
-| **Offline Unit & Integration Suite (`pytest`)** | 83+ tests (100% offline-safe, no live keys required) | **100% Passing** |
+| **Offline Unit & Integration Suite (`pytest`)** | 100+ tests (100% offline-safe, no live keys required) | **100% Passing** |
 | **Model Quality Gate (`src/validate_model.py`)** | Metrics, calibration, slice fairness, latency | **42 / 42 Passed** |
 | **Socratic Tutor Eval Gate (`src/evaluate_tutor.py`)** | Offline CI gate + Live Gemini adversarial run | **9 / 9 Passed** (`p95: 2.53s`) |
 | **GitHub Actions CI/CD** | All 6 jobs including automated Azure CD | **Green (`success`)** |
@@ -156,5 +181,6 @@ flowchart LR
 - **Run Full Offline Verification Locally:**
   ```bash
   .venv/bin/flake8 app src scripts tests && \
-  GOOGLE_API_KEY="" MLFLOW_OFFLINE="1" DATABASE_URL="" ADMIN_API_KEY="" AZURE_STORAGE_CONNECTION_STRING="" .venv/bin/pytest tests/ -q
+  GOOGLE_API_KEY="" MLFLOW_OFFLINE="1" DATABASE_URL="" ADMIN_API_KEY="" AZURE_STORAGE_CONNECTION_STRING="" GRAFANA_OTLP_TOKEN="" .venv/bin/pytest tests/ -q
   ```
+- **Alerting controls:** `ALERT_COOLDOWN_SECONDS` (default `1800`) sets the dedup window. `POST /alerts/test` (admin) sends a channel check right away, bypassing dedup. `GET /alerts/status` shows active incidents. Full Demo Reset clears the dedup state so a fresh demo pages again.
