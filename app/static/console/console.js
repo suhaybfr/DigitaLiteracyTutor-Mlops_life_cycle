@@ -347,7 +347,14 @@ function renderDrift(s) {
   el("k-drift-sub").textContent = (drift.drifted_features_count || 0) + " / " + (drift.total_features_checked || 11) +
     " features" + (drift.low_sample ? " · only " + drift.n_current + " rows" : "");
   const md = drift.model_drift;
-  el("k-acc").textContent = md ? (md.model_drift_detected ? "Dropped" : "Holding") : "Not measured";
+  el("k-acc").textContent = !md ? "Not measured"
+    : md.labels_sufficient === false ? "Too few labels"
+    : md.model_drift_detected ? "Dropped" : "Holding";
+  const pdft = drift.prediction_drift;
+  const parts = [];
+  if (md && md.balanced_accuracy_current != null) parts.push("balanced acc " + Math.round(md.balanced_accuracy_current * 100) + "%");
+  if (pdft) parts.push("flags " + Math.round(pdft.intervention_rate_current * 100) + "% for help (training " + Math.round(pdft.intervention_rate_reference * 100) + "%)");
+  el("k-acc-sub").textContent = parts.join(" · ");
   el("k-retrains").textContent = String(s.retrain?.retrain_runs_total || 0);
 
   const details = drift.feature_details || {};
@@ -443,6 +450,23 @@ el("check-quiz-btn").onclick = () => withBusy(el("check-quiz-btn"), async () => 
     el("drift-status").textContent = err.message;
   }
 });
+
+el("ref-from-window-btn").onclick = async () => {
+  const ok = await confirmAction("Use the current window as the drift reference?",
+    "Future traffic will be compared against these live students instead of the ASSISTments training data. " +
+    "Do this once you have 200+ rows of normal, real usage. Reset Window restores the training reference.",
+    "Use as reference");
+  if (!ok) return;
+  await withBusy(el("ref-from-window-btn"), async () => {
+    try {
+      const r = await api("/telemetry/reference/from-window", { method: "POST" });
+      el("drift-status").textContent = r.message + " (" + r.reference_rows + " rows). New traffic starts a fresh window.";
+      renderDrift(await loadSummary());
+    } catch (err) {
+      el("drift-status").textContent = err.message;
+    }
+  });
+};
 
 // ---------------------------------------------------------------- 4. retrain & approve
 const CMP_METRICS = [

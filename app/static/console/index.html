@@ -6,7 +6,7 @@
   <title>MLOps Console · Digital Literacy Assistant</title>
   <link rel="stylesheet" href="/console/assets/console.css?v=5">
   <script defer src="/console/assets/charts.js?v=4"></script>
-  <script defer src="/console/assets/console.js?v=5"></script>
+  <script defer src="/console/assets/console.js?v=7"></script>
 </head>
 <body>
   <header class="topbar">
@@ -154,7 +154,7 @@
         <div class="kpis">
           <div class="kpi"><span>Live rows (window / total)</span><strong id="k-rows">0 / 0</strong></div>
           <div class="kpi"><span>Model-weighted drift (alarm at 30%)</span><strong id="k-drift">0%</strong><small id="k-drift-sub">0 / 11 features</small></div>
-          <div class="kpi"><span>Model accuracy on live data</span><strong id="k-acc">Not measured</strong></div>
+          <div class="kpi"><span>Model accuracy on live data</span><strong id="k-acc">Not measured</strong><small id="k-acc-sub"></small></div>
           <div class="kpi"><span>Retrains run</span><strong id="k-retrains">0</strong></div>
         </div>
         <div class="card">
@@ -165,6 +165,7 @@
             <button type="button" class="btn btn-outline" data-sim="struggling" data-count="80">+80 Struggling students</button>
             <button type="button" class="btn btn-solid" data-sim="drifted" data-count="120">+120 Drifted cohort</button>
             <button type="button" class="btn btn-ghost" id="check-quiz-btn" title="Drift-check real quiz attempts from the Student app (needs 5+)">Check real quiz attempts</button>
+            <button type="button" class="btn btn-ghost" id="ref-from-window-btn" title="After 200+ rows of real traffic, compare future traffic against your own users instead of the ASSISTments training data">Use this window as our reference</button>
           </div>
           <p class="status-line" id="drift-status" aria-live="polite"></p>
         </div>
@@ -184,7 +185,8 @@
               <li><strong>Per feature, the right test for the data type:</strong> Kolmogorov–Smirnov for continuous features (effect = KS statistic, 0 = identical, 1 = no overlap) and chi-square for 0/1 flags such as final-hint reveals (effect = change in the share of 1s). KS is unreliable on 0/1 data.</li>
               <li><strong>Drifted feature:</strong> the change is statistically real (p &lt; 0.05) <em>and</em> large enough to matter (effect ≥ 0.10, the red tick).</li>
               <li><strong>Input drift alarm:</strong> drifted features are weighted by how much the serving model relies on them. The alarm fires when they carry 30% or more of the model's decision weight. Shifts in features the model barely uses, like practice count, cannot raise it alone.</li>
-              <li><strong>Performance drift:</strong> F1 or struggling-student recall drops 5 points or more on labelled live attempts.</li>
+              <li><strong>Performance drift (needs labels):</strong> recall of struggling and of on-track students is compared separately, each only when the window has at least 5 labelled attempts of that kind. A drop counts when it is 5+ points and statistically significant (binomial test). Unlike F1 or accuracy, this stays fair when a window is mostly struggling or mostly on-track.</li>
+              <li><strong>Prediction drift (no labels needed):</strong> whether the model's P(correct) scores and intervention rate differ from training. It is shown as a "watch" signal, not an alarm: on small windows it false-alarms about 25% of the time.</li>
               <li><strong>Fewer than 30 live rows:</strong> the verdict is flagged as indicative, because the tests have little power at that size.</li>
               <li><strong>Why this engine:</strong> it was benchmarked against Evidently, PSI, Wasserstein and Jensen-Shannon. See the <code>drift_tool_comparison</code> run in DagsHub.</li>
             </ul>
