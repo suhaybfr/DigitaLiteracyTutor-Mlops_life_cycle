@@ -52,12 +52,13 @@
     {
       "id": 3,
       "title": "Active Model Version",
-      "description": "Currently active model version (updates automatically on zero-downtime POST /model/reload).",
+      "description": "Model the API is serving right now. Shows only the newest series, so versions served earlier in the time range don't crowd the panel.",
       "type": "stat",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 4, "w": 6, "x": 8, "y": 1},
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "model_info_active == 1", "legendFormat": "{{model_version}} ({{model_type}})"}],
-      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "name"}
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "topk(1, timestamp(model_info_active == 1))", "legendFormat": "{{model_version}}", "instant": true, "range": false}],
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "name", "colorMode": "value", "graphMode": "none", "justifyMode": "center", "text": {"valueSize": 26}},
+      "fieldConfig": {"defaults": {"color": {"mode": "fixed", "fixedColor": "green"}}, "overrides": []}
     },
     {
       "id": 4,
