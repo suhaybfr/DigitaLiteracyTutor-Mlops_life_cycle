@@ -61,7 +61,12 @@ On every push to `main`, the 6th CI job (`deploy-azure`) will automatically roll
 
 ### B. Grafana Cloud Dashboard & Prometheus Scraping
 1. Sign up for the **Grafana Cloud Free Tier** (`grafana.com`).
-2. Import **`monitoring/grafana/dashboards/mlops_dashboard.json`** into Grafana Cloud (**Dashboards → New → Import**).
+2. Publish both dashboards (`mlops_dashboard.json` and `api_latency_dashboard.json`) in one step. Create a service account in Grafana Cloud (**Administration → Service accounts**, Editor role), then run:
+   ```bash
+   GRAFANA_URL=https://<stack>.grafana.net GRAFANA_SA_TOKEN=<token> \
+     .venv/bin/python scripts/publish_grafana_dashboards.py
+   ```
+   The script maps the repo's `prometheus` datasource UID to your Grafana Cloud Prometheus datasource and overwrites the dashboards in place (manual alternative: **Dashboards → New → Import**). Metrics push every 10 s (`GRAFANA_PUSH_INTERVAL_SECONDS`, min 5) and immediately after demo actions.
 3. Scrape `https://<your-aca-fqdn>/metrics` using **Grafana Cloud Metrics Endpoint** or Grafana Alloy with **`monitoring/grafana-cloud/alloy-config.river`** (passing `Authorization: Bearer <ADMIN_API_KEY>`).
 4. In Grafana Cloud **Alerting → Contact points**, add your **Email** contact point and import the 10 rules from **`monitoring/prometheus/alert_rules.yml`**.
 

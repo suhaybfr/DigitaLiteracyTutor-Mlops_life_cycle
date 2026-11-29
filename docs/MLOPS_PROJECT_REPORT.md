@@ -151,6 +151,20 @@ flowchart LR
   - Quizzes have clear empty and error states. PDF items show their filename instead of an internal skill id.
   - Deleting a PDF mid-quiz returns the quiz to setup. The "ease" label is now "typical pass rate".
 - **Grafana dashboard:** New panels for alert deliveries vs. deduplicated repeats, PDF quiz questions framed, RAG median top similarity, and Gemini token usage. The Grafana pusher now logs push failures and recoveries.
+- **Explainable Drift & Retraining console (`src/drift_explain.py`):**
+  - A verdict card answers "is live data still like the training data?" as *Stable*, *Minor shift*, *Input drift* or *Performance drift*, with the top reasons in plain English and a next step.
+  - A guided 4-step demo flow: send traffic → detect → retrain → verify or undo.
+  - One card per feature, sorted by severity. Each shows the change in human units ("Students open 2.4 hints per problem on average (training: 0.4)"), a training-vs-live mini histogram, a KS bar with the 0.10 threshold tick, the p-value, and whether the shift pushes predictions toward *struggling* or *mastery*. A "How is drift measured?" explainer and a raw statistics table sit underneath.
+  - Fixed a misleading metric: Evidently reports a **p-value** as `drift_score` while the SciPy fallback reports the **KS statistic**, so the old "KS Statistic" column meant opposite things in the cloud image and locally. Statistics are now always recomputed consistently with SciPy.
+- **API latency, verifiable live:**
+  - `RouteLatencyMiddleware` (pure ASGI, so streamed PDF uploads are not buffered) times every route by its template (`POST /predict/explain`, `GET /features/student/{student_id}`). `/latency/summary` now returns routes and internal stages with p95 targets.
+  - A new **Latency** tab refreshes every 2 s and has a one-click probe that compares browser round-trip time with server time. The probe's `log_interaction=false` calls no longer move live-traffic stats.
+  - A dedicated **Grafana API Latency dashboard** (`monitoring/grafana/dashboards/api_latency_dashboard.json`, uid `student-perf-latency`).
+- **Faster Grafana Cloud updates:**
+  - The OTLP pusher now pushes **immediately** (1 s debounce) after any state change (simulate, drift check, retrain, reload, reset), with a 10 s background interval instead of 20 s.
+  - Dashboard query windows shrank from 5–10 min to 1–2 min, and the default time range is the last 30 minutes, so a demo action shows up within seconds rather than as a sliver on a 6-hour chart.
+  - `scripts/publish_grafana_dashboards.py` publishes both dashboards to Grafana Cloud in one command and remaps the datasource UID.
+- **Deep links:** `/tutor/#drift` and `/tutor/#latency` open a tab directly, which is useful for demos.
 
 ---
 
@@ -182,5 +196,9 @@ flowchart LR
   ```bash
   .venv/bin/flake8 app src scripts tests && \
   GOOGLE_API_KEY="" MLFLOW_OFFLINE="1" DATABASE_URL="" ADMIN_API_KEY="" AZURE_STORAGE_CONNECTION_STRING="" GRAFANA_OTLP_TOKEN="" .venv/bin/pytest tests/ -q
+  ```
+- **Publish Grafana dashboards (after any dashboard JSON change):** create a Grafana Cloud service account with the Editor role, then:
+  ```bash
+  GRAFANA_URL=https://steadycandy2312.grafana.net GRAFANA_SA_TOKEN=<token> .venv/bin/python scripts/publish_grafana_dashboards.py
   ```
 - **Alerting controls:** `ALERT_COOLDOWN_SECONDS` (default `1800`) sets the dedup window. `POST /alerts/test` (admin) sends a channel check right away, bypassing dedup. `GET /alerts/status` shows active incidents. Full Demo Reset clears the dedup state so a fresh demo pages again.
