@@ -198,10 +198,13 @@ def _from_dagshub() -> Optional[dict[str, Any]]:
                 },
             }
         )
+    charts_run = latest.get("model_selection_comparison")
     return {
         "source": "dagshub",
         "source_label": "DagsHub MLflow (experiment student_performance_baseline)",
         "experiment_url": f"{DAGSHUB_REPO_URL}.mlflow/#/experiments/{exp.experiment_id}",
+        # Charts are logged by scripts/log_model_selection_to_dagshub.py
+        "charts_url": run_link(charts_run) + "/artifacts" if charts_run is not None else None,
         "models": models_out,
     }
 
@@ -259,6 +262,7 @@ def _from_reports() -> dict[str, Any]:
         "source": "repo_reports",
         "source_label": "Git-tracked reports/ (DagsHub unreachable or offline)",
         "experiment_url": f"{DAGSHUB_REPO_URL}.mlflow",
+        "charts_url": None,
         "models": models_out,
     }
 
