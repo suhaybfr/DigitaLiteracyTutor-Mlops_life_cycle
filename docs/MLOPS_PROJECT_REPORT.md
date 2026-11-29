@@ -168,17 +168,15 @@ flowchart LR
 - **Deep links:** `/tutor/#drift` and `/tutor/#latency` open a tab directly, which is useful for demos.
 
 ### Milestone 7 — MLOps Console, Evidence-Based Model Selection & Human-Approved Promotion
-- **Two apps, two audiences:** `/tutor/` is now a student-only Study Room (Practice quiz, Socratic tutor, Course Library). Every operator tool moved to a new **MLOps Console** at `/console/`, laid out as the lifecycle: Overview → Model selection → Predict & explain → Monitor drift → Retrain & approve → Latency. `#page` deep links work for demos.
-- **Model selection evidence (`src/model_comparison.py`, `GET /models/comparison`):** Random Forest, SVM (RBF) and Logistic Regression are pulled live from DagsHub MLflow (holdout `*_baseline_v2` / `svm_rbf_holdout_v2`, 5-fold `cv5_*`, split runs `*_test20/30/40`), with git-tracked `reports/` as an offline fallback. The console shows:
-  - a per-metric dot plot on zoomed scales;
-  - cross-validation means with ±std whiskers;
-  - an F1-across-split-sizes line chart;
-  - a verdict computed from the data. Random Forest wins all 7 metrics, with class-0 recall 0.842 vs 0.794 (SVM) and 0.827 (LogReg), ROC-AUC 0.977, and Brier 0.043.
+- **Two apps, two audiences:** `/tutor/` is now a student-only Study Room (Practice quiz, Socratic tutor, Course Library). Every operator tool moved to a new **MLOps Console** at `/console/`: Overview → Predict & explain → Monitor drift → Retrain & approve → Latency. `#page` deep links work for demos, and DagsHub links open the **Experiments** tab.
+- **Model-selection evidence lives in DagsHub:** `scripts/log_model_selection_to_dagshub.py` logs a `model_selection_comparison` run with three charts built from the tracked runs (held-out metrics, 5-fold CV mean ± std, F1 across test-split sizes) plus `verdict.md`. Random Forest wins all 7 metrics: class-0 recall 0.842 vs 0.794 (SVM) / 0.827 (LogReg), ROC-AUC 0.977, Brier 0.043. `GET /models/comparison` still serves the numbers (DagsHub first, repo `reports/` fallback).
 - **Retrain → compare → approve:** `retrain_cycle(require_approval=True)`, used by the console and the scheduled `--shadow` job, now only *stages* a candidate that passes the 42-check gate.
   - The candidate and the serving champion are scored on the same original held-out test set **and** on 30% of labelled live rows held out of training, so the comparison is fair.
   - `GET /models/candidate` returns both scores, shadow-traffic agreement, and a weighted recommendation. Struggling-student recall counts double, and a drop of 5 points or more triggers an explicit "trade-off: review" verdict.
   - Registry `@champion`, drift reference and live-window watermark change **only** when an operator clicks Promote (`approve_pending_candidate`). Reject (`reject_pending_candidate`) changes nothing.
   - An email reports when a candidate is ready for review.
+- **Every retrain logs its comparison to DagsHub:** champion and candidate metrics (`cmp_heldout_*`, `cmp_live_*`), a `training_data` tag, and a dependency-free SVG chart (`comparison/champion_vs_candidate.svg`) go on the candidate's MLflow run. The console shows the decision table and links to DagsHub.
+- **Cloud retraining now uses the real data:** `.dockerignore` had excluded `data/`, so in-cloud retrains silently trained and tested on 1,200/400 synthetic rows and failed the gate (13/39). CI now passes the DVC-pulled `train.csv`/`test.csv` into the image, and a candidate trained on synthetic data is flagged in the UI and on its run.
 - **Cross-container fixes:**
   - The scheduled retrain job ran in a different container from the API, so its local `.pkl` path made shadow deploys fail with 404. The API now falls back to the Blob artifact URI.
   - An approved model is uploaded to Blob and restored on startup, so scale-to-zero restarts keep serving it. Rollback records the return to baseline v2.
@@ -220,5 +218,5 @@ flowchart LR
   ```bash
   GRAFANA_URL=https://steadycandy2312.grafana.net GRAFANA_SA_TOKEN=<token> .venv/bin/python scripts/publish_grafana_dashboards.py
   ```
-- **Demo entry points:** Student app `/tutor/`, MLOps Console `/console/` (Overview, `#selection`, `#predict`, `#drift`, `#retrain`, `#latency`).
+- **Demo entry points:** Student app `/tutor/`, MLOps Console `/console/` (Overview, `#predict`, `#drift`, `#retrain`, `#latency`), model-selection charts in DagsHub Experiments → `model_selection_comparison`.
 - **Alerting controls:** `ALERT_COOLDOWN_SECONDS` (default `1800`) sets the dedup window. `POST /alerts/test` (admin) sends a channel check right away, bypassing dedup. `GET /alerts/status` shows active incidents. Full Demo Reset clears the dedup state so a fresh demo pages again.
