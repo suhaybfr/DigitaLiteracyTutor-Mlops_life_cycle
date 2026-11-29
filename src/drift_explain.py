@@ -95,6 +95,49 @@ def feature_drift_test(ref: np.ndarray, cur: np.ndarray) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Prediction drift (label-free: is the model scoring students differently?)
+# ---------------------------------------------------------------------------
+
+
+def model_scores(model: Any, df: pd.DataFrame, features: list[str]) -> np.ndarray:
+    X = df[features].astype(float)
+    if hasattr(model, "predict_proba"):
+        proba = np.asarray(model.predict_proba(X), dtype=float)
+        classes = list(getattr(model, "classes_", [0, 1]))
+        return proba[:, classes.index(1) if 1 in classes else -1]
+    return np.asarray(model.predict(X), dtype=float)
+
+
+def prediction_drift_test(
+    ref_scores: np.ndarray, cur_scores: np.ndarray, threshold: float = 0.5
+) -> dict[str, Any]:
+    """Compare the model's P(correct) distribution and intervention rate (needs no labels)."""
+    ref_scores = np.asarray(ref_scores, dtype=float)
+    cur_scores = np.asarray(cur_scores, dtype=float)
+    dist = feature_drift_test(ref_scores, cur_scores)
+    ref_int = (ref_scores < threshold).astype(float)
+    cur_int = (cur_scores < threshold).astype(float)
+    rate = feature_drift_test(ref_int, cur_int)
+    return {
+        "score_effect": dist["effect"],
+        "score_p_value": dist["p_value"],
+        "score_drifted": bool(dist["drifted"]),
+        "mean_p_correct_reference": round(float(ref_scores.mean()), 4),
+        "mean_p_correct_current": round(float(cur_scores.mean()), 4),
+        "intervention_rate_reference": round(float(ref_int.mean()), 4),
+        "intervention_rate_current": round(float(cur_int.mean()), 4),
+        "intervention_rate_p_value": rate["p_value"],
+        "intervention_rate_drifted": bool(rate["drifted"]),
+        "drifted": bool(dist["drifted"] or rate["drifted"]),
+        "direction": (
+            "more_interventions"
+            if cur_int.mean() > ref_int.mean()
+            else "fewer_interventions"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Model-importance weights (drift only matters where the model looks)
 # ---------------------------------------------------------------------------
 
@@ -344,6 +387,25 @@ def build_feature_details(
     }
 
 
+def _performance_reason(md: dict[str, Any]) -> str:
+    """Describe a performance drop with class-mix-fair numbers (per-class recall)."""
+    parts = []
+    for key, who in (("struggling", "struggling students caught"),
+                     ("on_track", "on-track students recognised")):
+        c = (md.get("per_class") or {}).get(key) or {}
+        if c.get("evaluated") and c.get("recall_reference") is not None:
+            arrow = "fell" if c.get("drifted") else "held"
+            parts.append(
+                f"{who} {arrow} {c['recall_reference']:.0%} → {c['recall_current']:.0%} "
+                f"(n={c['n_current']})"
+            )
+    bal_ref, bal_cur = md.get("balanced_accuracy_reference"), md.get("balanced_accuracy_current")
+    if bal_ref is not None and bal_cur is not None:
+        parts.append(f"balanced accuracy {bal_ref:.0%} → {bal_cur:.0%}")
+    detail = "; ".join(parts) if parts else "per-class recall dropped significantly"
+    return f"On labelled live attempts the model is measurably worse: {detail}."
+
+
 def build_drift_narrative(drift: dict[str, Any], window_rows: int = 0) -> dict[str, Any]:
     """Summarise a stored drift summary into a verdict, reasons, and a next step."""
     alarm = float(drift.get("alarm_threshold") or drift_alarm_threshold())
@@ -388,18 +450,12 @@ def build_drift_narrative(drift: dict[str, Any], window_rows: int = 0) -> dict[s
         if details[f].get("explanation")
     ]
     if model_drift:
-        cur_f1 = (md.get("current_metrics") or {}).get("f1_score")
-        ref_f1 = (md.get("reference_metrics") or {}).get("f1_score")
-        cur_acc = (md.get("current_metrics") or {}).get("accuracy")
-        ref_acc = (md.get("reference_metrics") or {}).get("accuracy")
-        f1_txt = (
-            f"F1 fell from {ref_f1:.2f} to {cur_f1:.2f}"
-            if isinstance(cur_f1, (int, float)) and isinstance(ref_f1, (int, float))
-            else f"F1 dropped by {float(md.get('f1_drop', 0.0)):.2f}"
+        reasons.insert(0, _performance_reason(md))
+    elif md and md.get("labels_sufficient") is False:
+        reasons.append(
+            "Accuracy on live data is not measured yet: fewer than 5 labelled attempts per "
+            "outcome in this window."
         )
-        if isinstance(cur_acc, (int, float)) and isinstance(ref_acc, (int, float)):
-            f1_txt += f" and accuracy from {ref_acc:.0%} to {cur_acc:.0%}"
-        reasons.insert(0, f"On labelled live attempts the model is less accurate: {f1_txt}.")
 
     if len(toward_struggle) > len(toward_mastery):
         cohort = "Live students look like they are struggling more than the training cohort"
@@ -454,6 +510,25 @@ def build_drift_narrative(drift: dict[str, Any], window_rows: int = 0) -> dict[s
         )
         recommendation = "No action needed. Inject a Drifted cohort to see detection work."
 
+    pdft = drift.get("prediction_drift") or {}
+    if pdft.get("drifted"):
+        rate_txt = (
+            f"it flags {pdft['intervention_rate_current']:.0%} of live students for tutor help "
+            f"vs {pdft['intervention_rate_reference']:.0%} in training"
+        )
+        if status in ("stable", "watch"):
+            status = "watch"
+            headline = "Watch: the model is scoring live students differently"
+            summary = (
+                f"Inputs have not shifted enough to raise the alarm, but the model's own outputs "
+                f"have: {rate_txt}. That can mean these students really differ, or that the "
+                "model fits them less well."
+            )
+            recommendation = (
+                "Collect labelled attempts: the accuracy check will show whether this is real "
+                "harm. Retrain if performance drift follows."
+            )
+        reasons.append(f"Prediction drift: {rate_txt} (score shift KS {pdft['score_effect']:.2f}).")
     if 0 < n_cur < MIN_RELIABLE_ROWS:
         reasons.append(
             f"Only {n_cur} live rows: the tests have little statistical power at this size, "

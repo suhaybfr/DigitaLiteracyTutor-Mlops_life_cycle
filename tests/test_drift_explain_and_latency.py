@@ -69,13 +69,20 @@ def test_drift_narrative_verdicts():
 
     drift_doc["model_drift"] = {
         "model_drift_detected": True,
-        "f1_drop": 0.12,
-        "reference_metrics": {"f1_score": 0.91},
-        "current_metrics": {"f1_score": 0.79},
+        "labels_sufficient": True,
+        "balanced_accuracy_reference": 0.92,
+        "balanced_accuracy_current": 0.78,
+        "per_class": {
+            "struggling": {"evaluated": True, "drifted": True, "recall_reference": 0.84,
+                           "recall_current": 0.61, "n_current": 40},
+            "on_track": {"evaluated": True, "drifted": False, "recall_reference": 0.99,
+                         "recall_current": 0.95, "n_current": 60},
+        },
     }
     perf = build_drift_narrative(drift_doc)
     assert perf["status"] == "performance_drift"
-    assert "F1 fell from 0.91 to 0.79" in perf["reasons"][0]
+    assert "struggling students caught fell 84% → 61%" in perf["reasons"][0]
+    assert "balanced accuracy 92% → 78%" in perf["reasons"][0]
 
 
 def test_summary_exposes_narrative_after_simulated_drift(client):

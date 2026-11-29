@@ -300,6 +300,21 @@ if _PROMETHEUS_AVAILABLE:
         "data_drift_share",
         "Fraction of 11 engineered features exhibiting statistical drift",
     )
+    MODEL_DRIFT_BAL_ACC_DROP = _get_or_create_metric(
+        Gauge,
+        "model_drift_balanced_accuracy_drop",
+        "Balanced-accuracy drop on labelled live attempts (class-mix fair)",
+    )
+    PREDICTION_DRIFT_DETECTED = _get_or_create_metric(
+        Gauge,
+        "prediction_drift_detected",
+        "1 if the serving model scores live students differently from the reference",
+    )
+    PREDICTED_INTERVENTION_RATE = _get_or_create_metric(
+        Gauge,
+        "predicted_intervention_rate",
+        "Share of the live drift window the model flags for tutor help (P(correct) < 0.5)",
+    )
     DATA_DRIFT_WEIGHTED = _get_or_create_metric(
         Gauge,
         "data_drift_weighted_share",
@@ -858,6 +873,10 @@ def _sync_drift_and_retrain_metrics(force: bool = True) -> None:
         md = drift_summary.get("model_drift") or {}
         MODEL_DRIFT_DETECTED.set(1 if md.get("model_drift_detected") else 0)
         MODEL_DRIFT_F1_DROP.set(float(md.get("f1_drop", 0.0)))
+        MODEL_DRIFT_BAL_ACC_DROP.set(float(md.get("balanced_accuracy_drop") or 0.0))
+        pdft = drift_summary.get("prediction_drift") or {}
+        PREDICTION_DRIFT_DETECTED.set(1 if pdft.get("drifted") else 0)
+        PREDICTED_INTERVENTION_RATE.set(float(pdft.get("intervention_rate_current", 0.0)))
         cur_f1 = (md.get("current_metrics") or {}).get("f1_score", 0.0)
         MODEL_DRIFT_CURRENT_F1.set(float(cur_f1))
         MODEL_DRIFT_CLASS0_RECALL_DROP.set(float(md.get("class0_recall_drop", 0.0)))
@@ -2285,6 +2304,60 @@ def check_window_drift():
     }
 
 
+@app.post(
+    "/telemetry/reference/from-window",
+    tags=["Monitoring"],
+    dependencies=[Depends(require_admin_api_key)],
+)
+def set_reference_from_window(min_rows: int = 200):
+    """Make the current live window the drift reference ("compare against our own users").
+
+    The model was trained on ASSISTments students; once enough real traffic has been seen,
+    drift is more useful when it means "different from our users". The window start moves
+    forward, so only traffic after this point is compared. A reset restores the training
+    reference.
+    """
+    from src.retrain import _write_status
+
+    flush_pending_telemetry()
+    drift_dir, status_path = _retrain_paths()
+    status = _get_latest_retrain_status(drift_dir)
+    if status.get("status") == "awaiting_approval":
+        raise HTTPException(
+            status_code=409, detail="Promote or reject the pending retrained candidate first."
+        )
+    watermark = int(status.get("watermark_rows", 0))
+    window = load_live_interactions(labeled_only=False, since_row=watermark)
+    min_rows = max(50, int(min_rows))
+    if len(window) < min_rows:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Need at least {min_rows} live rows in the window (currently {len(window)}).",
+        )
+    cols = [c for c in [*FEATURE_COLS, TARGET_COL] if c in window.columns]
+    drift_dir.mkdir(parents=True, exist_ok=True)
+    window[cols].to_csv(drift_dir / "active_reference.csv", index=False)
+    total = int(get_live_buffer_stats(watermark_rows=watermark)["total_rows"])
+    _write_status(
+        status_path,
+        {
+            **status,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "status": "reference_updated",
+            "watermark_rows": total,
+            "reference_source": "live_window",
+            "reference_rows": int(len(window)),
+        },
+    )
+    _sync_drift_and_retrain_metrics()
+    request_grafana_push()
+    return {
+        "reference_rows": int(len(window)),
+        "window_starts_after_row": total,
+        "message": "Drift is now measured against your own users' recent traffic.",
+    }
+
+
 @app.post("/alerts/test", tags=["Monitoring"], dependencies=[Depends(require_admin_api_key)])
 def test_alert_webhook():
     """Send a test notification to every configured channel (Discord / webhook + email)."""
@@ -2730,6 +2803,12 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
     # 3. Grade real answer -> ground-truth binary outcome (0/1)
     is_correct = body.selected_answer.strip() == str(item["correct_answer"]).strip()
     correct_int = 1 if is_correct else 0
+    # Monitoring/retraining label must mean what the model's training label means. In the
+    # ASSISTments data `correct` = solved on the FIRST attempt WITHOUT hints (any hint or a
+    # retry => 0; P(correct | hint) is 0.0 in train.csv). The live quiz logs every
+    # submission, so a 2nd-try or hinted success is "correct" for the student (UI feedback)
+    # but 0 for the model; otherwise performance drift and retraining see contradictory labels.
+    label_int = 1 if (is_correct and attempt_count == 1 and hints_used == 0) else 0
 
     # 4. Run active Champion model + Monte-Carlo Shapley explanation
     df = _build_feature_dataframe([features_obj])
@@ -2740,7 +2819,7 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
     interaction_id = uuid.uuid4().hex[:12]
     _record_live_scoring_metrics(preds, probs)
     _score_shadow_nonfatal(
-        df, preds, interaction_ids=[interaction_id], correct_values=[correct_int]
+        df, preds, interaction_ids=[interaction_id], correct_values=[label_int]
     )
 
     # 5. Persist labeled interaction event (async on Postgres, sync on local CSV) + update FS
@@ -2759,7 +2838,7 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
                     "probability": pred_res.probability,
                     "needs_intervention": pred_res.needs_intervention,
                     "model_version": pred_res.model_version,
-                    TARGET_COL: correct_int,
+                    TARGET_COL: label_int,
                 }
             ]
         )
@@ -2772,7 +2851,7 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
                 sess["student_ctx_after"] = storage.record_student_outcome(
                     student_id=body.student_id,
                     skill_name=item["skill_name"],
-                    correct=correct_int,
+                    correct=label_int,
                 )
                 sess["outcome_recorded"] = True
             student_ctx_after = sess["student_ctx_after"]
@@ -2780,7 +2859,7 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
         student_ctx_after = storage.record_student_outcome(
             student_id=body.student_id,
             skill_name=item["skill_name"],
-            correct=correct_int,
+            correct=label_int,
         )
 
     latency = time.perf_counter() - start
@@ -2825,6 +2904,7 @@ def submit_assessment_answer(body: AssessmentSubmitRequest):
         "attempt_number": attempt_count,
         "is_correct": is_correct,
         "correct": correct_int,
+        "model_label": label_int,
         "ms_first_response": round(ms_first_response, 1),
         "computed_features": computed_dict,
         "explanation": explanation,

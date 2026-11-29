@@ -4,7 +4,7 @@
   "uid": "student-perf-mlops",
   "timezone": "browser",
   "schemaVersion": 38,
-  "version": 7,
+  "version": 8,
   "refresh": "5s",
   "time": {
     "from": "now-30m",
@@ -314,15 +314,17 @@
     },
     {
       "id": 21,
-      "title": "Classification Drift (F1 Drop & Flag)",
+      "title": "Model & Prediction Drift",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 7, "w": 4, "x": 16, "y": 25},
       "targets": [
-        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "model_drift_f1_drop", "legendFormat": "F1 Drop"},
-        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "model_drift_class0_recall_drop", "legendFormat": "Class-0 Recall Drop"},
-        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "model_drift_detected", "legendFormat": "Drift Flag"}
-      ]
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "model_drift_balanced_accuracy_drop", "legendFormat": "Balanced acc drop"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "model_drift_class0_recall_drop", "legendFormat": "Struggling recall drop"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "prediction_drift_detected", "legendFormat": "Prediction drift"},
+        {"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "model_drift_detected", "legendFormat": "Performance drift flag"}
+      ],
+      "description": "Balanced-accuracy and struggling-student recall drop on labelled live attempts (fair whatever the class mix), plus label-free prediction drift."
     },
     {
       "id": 22,

@@ -298,6 +298,7 @@ def compute_drift_report(
     log_to_mlflow: bool = False,
     _save_to_db: bool = True,
     feature_weights: Optional[dict[str, float]] = None,
+    prediction_drift: Optional[dict] = None,
 ) -> dict:
     """Generate a data-drift report across the 11 engineered features."""
     os.makedirs(output_dir, exist_ok=True)
@@ -354,6 +355,7 @@ def compute_drift_report(
     for col, d in feature_details.items():
         d["weight"] = round(float(weights.get(col, 0.0)), 4)
     drift_results["feature_details"] = feature_details
+    drift_results["prediction_drift"] = prediction_drift
 
     summary_payload = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -367,6 +369,7 @@ def compute_drift_report(
         "n_current": drift_results["n_current"],
         "low_sample": drift_results["low_sample"],
         "html_engine": html_engine,
+        "prediction_drift": prediction_drift,
         "drifted_features_count": drifted_count,
         "total_features_checked": len(shared_features),
         "feature_drift": drift_results["feature_drift"],
@@ -464,6 +467,77 @@ def _safe_classification_metrics(
     return classification_metrics(y_true, y_pred, y_score)
 
 
+MIN_LABELS_PER_CLASS = 5
+
+
+def _per_class_recall_drift(
+    y_ref: np.ndarray,
+    ref_pred: np.ndarray,
+    y_cur: np.ndarray,
+    cur_pred: np.ndarray,
+    min_drop: float = 0.05,
+    alpha: float = 0.05,
+) -> dict:
+    """Per-class recall comparison that is fair whatever the class mix of the live window."""
+    from scipy.stats import binomtest
+
+    per_class: dict[str, dict] = {}
+    drifted = False
+    for cls, name in ((0, "struggling"), (1, "on_track")):
+        ref_mask, cur_mask = y_ref == cls, y_cur == cls
+        n_ref, n_cur = int(ref_mask.sum()), int(cur_mask.sum())
+        ref_rec = float(np.mean(ref_pred[ref_mask] == cls)) if n_ref else None
+        cur_hits = int(np.sum(cur_pred[cur_mask] == cls))
+        cur_rec = cur_hits / n_cur if n_cur else None
+        entry: dict = {
+            "n_reference": n_ref,
+            "n_current": n_cur,
+            "recall_reference": None if ref_rec is None else round(ref_rec, 4),
+            "recall_current": None if cur_rec is None else round(cur_rec, 4),
+            "evaluated": bool(n_cur >= MIN_LABELS_PER_CLASS and ref_rec is not None),
+        }
+        if entry["evaluated"]:
+            p_val = float(
+                binomtest(cur_hits, n_cur, min(max(ref_rec, 1e-6), 1 - 1e-6), "less").pvalue
+            )
+            drop = ref_rec - cur_rec
+            entry["recall_drop"] = round(drop, 4)
+            entry["p_value"] = round(p_val, 6)
+            entry["drifted"] = bool(drop >= min_drop and p_val < alpha)
+            drifted = drifted or entry["drifted"]
+        per_class[name] = entry
+
+    both = all(per_class[c]["evaluated"] for c in per_class)
+    bal_ref = (
+        round(float(np.mean([per_class[c]["recall_reference"] for c in per_class])), 4)
+        if all(per_class[c]["recall_reference"] is not None for c in per_class)
+        else None
+    )
+    bal_cur = (
+        round(float(np.mean([per_class[c]["recall_current"] for c in per_class])), 4)
+        if both
+        else None
+    )
+    evaluated = [c for c in per_class if per_class[c]["evaluated"]]
+    if not evaluated:
+        basis = f"insufficient_labels (need >= {MIN_LABELS_PER_CLASS} labelled rows per class)"
+    elif both:
+        basis = "balanced (both classes evaluated)"
+    else:
+        basis = f"{evaluated[0]} recall only (other class has < {MIN_LABELS_PER_CLASS} labels)"
+    return {
+        "drifted": drifted,
+        "per_class": per_class,
+        "labels_sufficient": bool(evaluated),
+        "decision_basis": basis,
+        "balanced_accuracy_reference": bal_ref,
+        "balanced_accuracy_current": bal_cur,
+        "balanced_accuracy_drop": (
+            round(bal_ref - bal_cur, 4) if bal_ref is not None and bal_cur is not None else None
+        ),
+    }
+
+
 def evaluate_model_drift(
     reference_df: pd.DataFrame,
     current_df: pd.DataFrame,
@@ -522,11 +596,13 @@ def evaluate_model_drift(
     acc_drop = round(float(ref_metrics["accuracy"] - cur_metrics["accuracy"]), 6)
     c0_recall_drop = round(float(ref_c0_rec - cur_c0_rec), 6)
 
-    model_drift_detected = bool(
-        f1_drop >= f1_drop_threshold
-        or acc_drop >= f1_drop_threshold
-        or c0_recall_drop >= f1_drop_threshold
-    )
+    # Fair, class-mix-invariant performance check. F1 and accuracy swing with the share of
+    # struggling students in a window (an all-struggling batch has F1 ~ 0 even when the
+    # model is right), so the decision uses per-class recall: each class is judged only when
+    # it has enough labelled rows, and a drop must be both practically large (>= threshold)
+    # and statistically significant (one-sided binomial test vs the reference recall).
+    perf = _per_class_recall_drift(y_ref, ref_pred, y_cur, cur_pred, f1_drop_threshold)
+    model_drift_detected = bool(perf["drifted"])
 
     ref_with_pred = ref_valid.copy()
     cur_with_pred = cur_valid.copy()
@@ -546,13 +622,20 @@ def evaluate_model_drift(
         "current_metrics": {k: round(float(v), 6) for k, v in cur_metrics.items()},
         "reference_class0_recall": round(float(ref_c0_rec), 6),
         "current_class0_recall": round(float(cur_c0_rec), 6),
+        "balanced_accuracy_reference": perf["balanced_accuracy_reference"],
+        "balanced_accuracy_current": perf["balanced_accuracy_current"],
+        "balanced_accuracy_drop": perf["balanced_accuracy_drop"],
+        "per_class": perf["per_class"],
+        "labels_sufficient": perf["labels_sufficient"],
+        "decision_basis": perf["decision_basis"],
         "classification_html_path": cls_html,
     }
 
     print(
         f"[Monitoring] Model drift: {'DETECTED' if model_drift_detected else 'OK'} | "
-        f"Ref F1={ref_metrics['f1_score']:.4f} -> Cur F1={cur_metrics['f1_score']:.4f} "
-        f"(drop={f1_drop:+.4f}) | Class-0 Recall={ref_c0_rec:.4f} -> {cur_c0_rec:.4f}"
+        f"balanced acc {perf['balanced_accuracy_reference']} -> "
+        f"{perf['balanced_accuracy_current']} | struggling recall {ref_c0_rec:.3f} -> "
+        f"{cur_c0_rec:.3f} | basis: {perf['decision_basis']}"
     )
     return result
 
@@ -575,6 +658,10 @@ def run_full_monitoring(
     will_eval_model = bool(model_path and os.path.exists(model_path))
     from src.drift_explain import model_importance_weights
 
+    prediction_drift = _prediction_drift_or_none(
+        reference_df, current_df, model_path if will_eval_model else None
+    )
+
     # Weight drift by what the *serving* model relies on (baseline importances otherwise)
     weights = model_importance_weights(
         [c for c in FEATURE_COLS if c in reference_df.columns and c in current_df.columns],
@@ -588,6 +675,7 @@ def run_full_monitoring(
         log_to_mlflow=False,
         _save_to_db=not will_eval_model,
         feature_weights=weights,
+        prediction_drift=prediction_drift,
     )
 
     model_drift = None
@@ -695,6 +783,16 @@ def log_drift_check_to_mlflow(summary: dict, background: bool = True) -> Optiona
                 vals[f"effect_{feat}"] = float(d.get("ks_stat", 0.0))
                 vals[f"pvalue_{feat}"] = float(d.get("p_value", 1.0))
                 vals[f"drifted_{feat}"] = 1.0 if d.get("drifted") else 0.0
+            pdft = summary.get("prediction_drift") or {}
+            if pdft:
+                vals["prediction_drifted"] = 1.0 if pdft.get("drifted") else 0.0
+                vals["prediction_score_effect"] = float(pdft.get("score_effect", 0.0))
+                vals["intervention_rate_current"] = float(
+                    pdft.get("intervention_rate_current", 0.0)
+                )
+                vals["intervention_rate_reference"] = float(
+                    pdft.get("intervention_rate_reference", 0.0)
+                )
             if md:
                 vals["model_drift_detected"] = 1.0 if md.get("model_drift_detected") else 0.0
                 vals["f1_drop"] = float(md.get("f1_drop", 0.0) or 0.0)
@@ -719,6 +817,37 @@ def log_drift_check_to_mlflow(summary: dict, background: bool = True) -> Optiona
     thread = threading.Thread(target=_run, name="drift-mlflow-log", daemon=False)
     thread.start()
     return thread
+
+
+def _prediction_drift_or_none(
+    reference_df: pd.DataFrame, current_df: pd.DataFrame, model_path: Optional[str]
+) -> Optional[dict]:
+    """Label-free check: does the serving model score live students differently?"""
+    from src.drift_explain import _BASELINE_MODEL, model_scores, prediction_drift_test
+
+    path = Path(model_path) if model_path else _BASELINE_MODEL
+    feats = [c for c in FEATURE_COLS if c in reference_df.columns and c in current_df.columns]
+    if not path.exists() or len(feats) != len(FEATURE_COLS) or len(current_df) == 0:
+        return None
+    try:
+        model = _cached_model(str(path))
+        return prediction_drift_test(
+            model_scores(model, reference_df, feats), model_scores(model, current_df, feats)
+        )
+    except Exception as exc:
+        print(f"[Monitoring] Notice: prediction drift skipped ({exc})")
+        return None
+
+
+_model_cache: dict[str, tuple[float, object]] = {}
+
+
+def _cached_model(path: str):
+    mtime = os.path.getmtime(path)
+    hit = _model_cache.get(path)
+    if hit is None or hit[0] != mtime:
+        _model_cache[path] = (mtime, joblib.load(path))
+    return _model_cache[path][1]
 
 
 DRIFT_ALERT_KEY = "pipeline_drift"
