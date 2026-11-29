@@ -177,8 +177,33 @@ def execute_retrain_job(
     return result
 
 
+def _page_retrain_failure(error: str, *, background: bool) -> None:
+    try:
+        from src.alerts import notify_alert
+
+        notify_alert(
+            title="Retrain job crashed",
+            message=(
+                "The out-of-band retraining job raised an exception before finishing. "
+                "No model was promoted; the current champion keeps serving."
+            ),
+            severity="critical",
+            fields={"Error": error[:500]},
+            dedup_key="retrain_job_failed",
+            action="Check the worker logs (Azure Container Apps Job executions), then retry.",
+            background=background,
+        )
+    except Exception:
+        pass
+
+
 def submit_async_retrain_job(**kwargs: Any) -> dict[str, Any]:
-    """Queue an out-of-band background retraining job and return its ``job_id`` immediately."""
+    """Queue an out-of-band background retraining job and return its ``job_id`` immediately.
+
+    Single-flight: while a job is queued or running, the existing job record is returned
+    (with ``"deduplicated": True``) instead of starting a second concurrent retrain that
+    would race on the same status file, challenger artifact, and reference window.
+    """
     job_id = f"retrain_{uuid.uuid4().hex[:12]}"
     now_iso = datetime.now(timezone.utc).isoformat()
     record: dict[str, Any] = {
@@ -191,8 +216,14 @@ def submit_async_retrain_job(**kwargs: Any) -> dict[str, Any]:
         "error": None,
     }
     with _jobs_lock:
+        in_flight = next(
+            (j for j in _jobs.values() if j["status"] in ("queued", "running")), None
+        )
+        if in_flight is not None:
+            return {**in_flight, "deduplicated": True}
         if len(_jobs) > 100:
-            for old_id in list(_jobs.keys())[:25]:
+            finished = [k for k, j in _jobs.items() if j["status"] not in ("queued", "running")]
+            for old_id in finished[:25]:
                 _jobs.pop(old_id, None)
         _jobs[job_id] = record
 
@@ -207,10 +238,12 @@ def submit_async_retrain_job(**kwargs: Any) -> dict[str, Any]:
                 _jobs[job_id]["finished_at"] = datetime.now(timezone.utc).isoformat()
                 _jobs[job_id]["result"] = res
         except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
             with _jobs_lock:
                 _jobs[job_id]["status"] = "failed"
                 _jobs[job_id]["finished_at"] = datetime.now(timezone.utc).isoformat()
-                _jobs[job_id]["error"] = f"{type(exc).__name__}: {exc}"
+                _jobs[job_id]["error"] = err
+            _page_retrain_failure(err, background=True)
 
     thread = threading.Thread(target=_runner, name=f"worker-{job_id}", daemon=True)
     thread.start()
@@ -255,14 +288,18 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
-    out = execute_retrain_job(
-        from_live=args.from_live,
-        force=args.force,
-        drift_threshold=args.drift_threshold,
-        deploy_as_shadow=args.shadow,
-        hot_reload=args.hot_reload,
-        api_url=args.api_url,
-    )
+    try:
+        out = execute_retrain_job(
+            from_live=args.from_live,
+            force=args.force,
+            drift_threshold=args.drift_threshold,
+            deploy_as_shadow=args.shadow,
+            hot_reload=args.hot_reload,
+            api_url=args.api_url,
+        )
+    except Exception as exc:
+        _page_retrain_failure(f"{type(exc).__name__}: {exc}", background=False)
+        raise
     print(json.dumps(out, indent=2, default=str))
     return 0 if out.get("status") != "failed" else 1
 

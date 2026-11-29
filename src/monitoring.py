@@ -562,8 +562,12 @@ def run_full_monitoring(
     tag: Optional[str] = None,
     f1_drop_threshold: float = 0.05,
     log_to_mlflow: bool = False,
+    alert: bool = True,
 ) -> dict:
-    """Run data drift and (optionally) model performance drift together."""
+    """Run data drift and (optionally) model performance drift together.
+
+    ``alert=False`` skips paging (e.g. post-retrain verification checks).
+    """
     tag = tag or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     will_eval_model = bool(model_path and os.path.exists(model_path))
     drift_results = compute_drift_report(
@@ -607,32 +611,84 @@ def run_full_monitoring(
     if log_to_mlflow:
         _log_drift_to_mlflow(tag, drift_results, model_drift=model_drift)
 
-    # Milestone 5: Optional Discord / webhook paging on covariate or concept drift
-    try:
-        from src.alerts import send_alert_webhook
-
-        is_data_drift = bool(drift_results.get("dataset_drifted", False))
-        is_model_drift = bool((model_drift or {}).get("model_drift_detected", False))
-        if is_data_drift or is_model_drift:
-            sev = "critical" if is_model_drift else "warning"
-            send_alert_webhook(
-                title="Drift Detected on Student Performance Pipeline",
-                message=(
-                    f"Tag `{tag}` flagged covariate/model drift "
-                    f"(drift_share={drift_results.get('drift_share', 0.0):.1%}, "
-                    f"model_drift={is_model_drift})."
-                ),
-                severity=sev,
-                fields={
-                    "Drift Share": f"{drift_results.get('drift_share', 0.0):.1%}",
-                    "Drifted Features": f"{drift_results.get('drifted_features_count', 0)}/11",
-                    "Model Drift": str(is_model_drift),
-                },
-            )
-    except Exception:
-        pass
+    if alert:
+        _page_on_drift(drift_results, model_drift, tag)
 
     return drift_results
+
+
+DRIFT_ALERT_KEY = "pipeline_drift"
+
+
+def _page_on_drift(drift_results: dict, model_drift: Optional[dict], tag: str) -> None:
+    """Deduplicated drift paging: fire once per episode, escalate, then send one resolve."""
+    try:
+        from src.alerts import notify_alert, resolve_alert
+
+        share = float(drift_results.get("drift_share", 0.0))
+        n_drifted = int(drift_results.get("drifted_features_count", 0))
+        is_data_drift = bool(drift_results.get("dataset_drifted", False))
+        md = model_drift or {}
+        is_model_drift = bool(md.get("model_drift_detected", False))
+        scores = drift_results.get("feature_drift_scores") or {}
+        flags = drift_results.get("feature_drift") or {}
+        drifted = sorted(
+            (f for f, hit in flags.items() if hit),
+            key=lambda f: -float(scores.get(f, 0.0) or 0.0),
+        )
+        fields = {
+            "Drift share": f"{share:.1%}",
+            "Drifted features": f"{n_drifted}/{len(ENGINEERED_FEATURES)}",
+            "Top drifted": ", ".join(drifted[:4]) or "—",
+            "Check": tag,
+        }
+        if md:
+            fields["F1 drop"] = f"{float(md.get('f1_drop', 0.0) or 0.0):+.3f}"
+
+        if not (is_data_drift or is_model_drift):
+            resolve_alert(
+                DRIFT_ALERT_KEY,
+                title="Drift on student performance pipeline",
+                message=(
+                    f"The latest check ({tag}) is back within tolerance: "
+                    f"{n_drifted} of {len(ENGINEERED_FEATURES)} features drifted ({share:.0%})."
+                ),
+                fields={"Drift share": f"{share:.1%}", "Check": tag},
+            )
+            return
+
+        if is_model_drift:
+            title = "Model performance drift detected"
+            message = (
+                f"Live accuracy has degraded: F1 dropped {float(md.get('f1_drop', 0.0)):.3f} "
+                f"versus the reference window, with {n_drifted} of "
+                f"{len(ENGINEERED_FEATURES)} input features drifting ({share:.0%})."
+            )
+            action = (
+                "Retrain now from the Drift & Retraining console (or wait for the scheduled "
+                "job), then review the Shadow Challenger before promoting it."
+            )
+        else:
+            title = "Input data drift detected"
+            message = (
+                f"{n_drifted} of {len(ENGINEERED_FEATURES)} engineered features ({share:.0%}) "
+                "have shifted away from the training distribution. Model accuracy has not "
+                "degraded measurably yet."
+            )
+            action = (
+                "Check the per-feature KS scores in Grafana. If this cohort is the new "
+                "normal, run a drift-gated retrain."
+            )
+        notify_alert(
+            title=title,
+            message=message,
+            severity="critical" if is_model_drift else "warning",
+            fields=fields,
+            dedup_key=DRIFT_ALERT_KEY,
+            action=action,
+        )
+    except Exception:
+        pass
 
 
 def _synthetic_11_feature_frame(n: int, seed: int) -> pd.DataFrame:

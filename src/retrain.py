@@ -476,6 +476,7 @@ def retrain_cycle(
     reload_result = None
     active_artifact = prev.get("active_artifact_path", "models/baseline_model.pkl")
     active_version = prev.get("active_model_version", "random_forest_baseline_v2")
+    champ_f1: Optional[float] = None
 
     if not gate["passed"]:
         gate_failures_total += 1
@@ -555,6 +556,7 @@ def retrain_cycle(
                 output_dir=str(output_dir),
                 tag=f"post_retrain_r{promotions_total}",
                 log_to_mlflow=False,
+                alert=False,
             )
             if reload_url:
                 try:
@@ -611,36 +613,16 @@ def retrain_cycle(
     }
     _write_status(status_file, status_payload)
 
-    # Milestone 5: Optional Discord / webhook paging on promotion or gate failure
-    try:
-        from src.alerts import send_alert_webhook
-
-        if status == "promoted":
-            send_alert_webhook(
-                title=f"Model Promoted: {active_version}",
-                message=(
-                    f"Candidate passed {gate['passed_checks']}/{gate['total_checks']} checks "
-                    f"(Test F1={new_f1:.4f}) and was promoted."
-                ),
-                severity="info",
-                fields={
-                    "Version": active_version,
-                    "Test F1": f"{new_f1:.4f}",
-                    "Quality Gate": f"{gate['passed_checks']}/{gate['total_checks']}",
-                },
-            )
-        elif status == "gate_failed":
-            send_alert_webhook(
-                title="Retrain Quality Gate Failed",
-                message=(
-                    f"Candidate failed quality gate "
-                    f"({gate['passed_checks']}/{gate['total_checks']}); Champion retained."
-                ),
-                severity="critical",
-                fields={"Test F1": f"{new_f1:.4f}"},
-            )
-    except Exception:
-        pass
+    _page_on_retrain_outcome(
+        status=status,
+        gate=gate,
+        new_f1=new_f1,
+        champ_f1=champ_f1,
+        active_version=active_version,
+        drift_share=drift_share,
+        post_drift=post_drift,
+        failed_checks=[c.get("check", "?") for c in (gate.get("failures") or [])],
+    )
 
     return {
         **status_payload,
@@ -648,6 +630,80 @@ def retrain_cycle(
         "drift_summary": drift_summary,
         "registry": reg_result,
     }
+
+
+def _page_on_retrain_outcome(
+    *,
+    status: str,
+    gate: dict,
+    new_f1: float,
+    champ_f1: Optional[float],
+    active_version: str,
+    drift_share: float,
+    post_drift: Optional[dict],
+    failed_checks: list,
+) -> None:
+    """Notify on promotion / gate failure (deduplicated; no page for 'challenger kept')."""
+    try:
+        from src.alerts import notify_alert, resolve_alert
+        from src.monitoring import DRIFT_ALERT_KEY
+
+        gate_txt = f"{gate['passed_checks']}/{gate['total_checks']}"
+        fields = {
+            "Candidate F1": f"{new_f1:.4f}",
+            "Champion F1": f"{champ_f1:.4f}" if champ_f1 is not None else "—",
+            "Quality gate": gate_txt,
+            "Trigger drift share": f"{drift_share:.1%}",
+        }
+        if status == "promoted":
+            post_share = (post_drift or {}).get("drift_share")
+            if post_share is not None:
+                fields["Post-retrain drift share"] = f"{float(post_share):.1%}"
+            notify_alert(
+                title=f"Retrained model promoted: {active_version}",
+                message=(
+                    f"The drift-triggered candidate passed all {gate_txt} quality-gate checks "
+                    "and is now the active champion. Baseline v2 remains one click away "
+                    "via Rollback."
+                ),
+                severity="info",
+                fields={"Version": active_version, **fields},
+                dedup_key=f"retrain_promoted:{active_version}",
+                action="Watch live intervention rate and error rate in Grafana for 30 minutes.",
+                background=False,
+            )
+            if post_drift is not None and not post_drift.get("dataset_drifted", False):
+                resolve_alert(
+                    DRIFT_ALERT_KEY,
+                    title="Drift on student performance pipeline",
+                    message=(
+                        f"Resolved by retraining: {active_version} brought the live window "
+                        "back within the drift tolerance."
+                    ),
+                    fields={"Version": active_version},
+                    background=False,
+                )
+        elif status == "gate_failed":
+            if failed_checks:
+                fields["Failed checks"] = ", ".join(str(c) for c in failed_checks[:5])
+            notify_alert(
+                title="Retrain blocked by quality gate",
+                message=(
+                    f"The retrained candidate passed only {gate_txt} checks, so it was NOT "
+                    "promoted. The current champion keeps serving, but the drift that "
+                    "triggered retraining is still unaddressed."
+                ),
+                severity="critical",
+                fields=fields,
+                dedup_key="retrain_gate_failed",
+                action=(
+                    "Open reports/drift/retrain_candidate_metrics.json to see which checks "
+                    "failed, and check the live window for label noise or a tiny labeled slice."
+                ),
+                background=False,
+            )
+    except Exception:
+        pass
 
 
 def _parse_args() -> argparse.Namespace:

@@ -92,3 +92,13 @@ groups:
         annotations:
           summary: "RAG Tutor endpoint errors detected"
           description: "One or more /tutor/ask or /tutor/documents errors occurred in the last 5 minutes."
+
+      # ── Paging channel broken (Discord webhook / SMTP rejecting deliveries) ─
+      - alert: AlertDeliveryFailing
+        expr: sum(increase(alert_notifications_total{outcome="failed"}[15m])) >= 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Alert notifications are failing to deliver"
+          description: "Discord webhook or SMTP rejected at least one page in the last 15 minutes; on-call may be missing drift or retrain alerts. Run POST /alerts/test to diagnose."

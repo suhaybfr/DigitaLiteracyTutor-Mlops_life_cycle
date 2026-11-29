@@ -18,12 +18,15 @@ for p in (str(ROOT_DIR), str(SRC_DIR)):
 
 @pytest.fixture(autouse=True)
 def _reset_rate_limiters_per_test():
-    """Keep per-IP rate-limiter buckets isolated across tests."""
+    """Keep per-IP rate-limiter buckets and deduplicated alert state isolated across tests."""
+    from src.alerts import reset_alert_state
     from src.security import reset_rate_limiters
 
     reset_rate_limiters()
+    reset_alert_state()
     yield
     reset_rate_limiters()
+    reset_alert_state()
 
 
 @pytest.fixture

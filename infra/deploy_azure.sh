@@ -132,7 +132,8 @@ add_secret_env "supabase-service-key" "SUPABASE_SERVICE_ROLE_KEY" "${SUPABASE_SE
 add_secret_env "admin-api-key" "ADMIN_API_KEY" "${ADMIN_API_KEY:-}"
 add_secret_env "azure-storage-conn" "AZURE_STORAGE_CONNECTION_STRING" "${AZURE_STORAGE_CONNECTION_STRING:-}"
 add_secret_env "mlflow-password" "MLFLOW_TRACKING_PASSWORD" "${MLFLOW_TRACKING_PASSWORD:-}"
-add_secret_env "alert-webhook-url" "ALERT_WEBHOOK_URL" "${ALERT_WEBHOOK_URL:-${DISCORD_WEBHOOK_URL:-}}"
+# Alerting is Gmail SMTP only (Discord webhook retired); optional generic webhook if ever set
+add_secret_env "alert-webhook-url" "ALERT_WEBHOOK_URL" "${ALERT_WEBHOOK_URL:-}"
 add_secret_env "smtp-password" "SMTP_PASSWORD" "${SMTP_PASSWORD:-}"
 add_secret_env "grafana-otlp-token" "GRAFANA_OTLP_TOKEN" "${GRAFANA_OTLP_TOKEN:-}"
 
