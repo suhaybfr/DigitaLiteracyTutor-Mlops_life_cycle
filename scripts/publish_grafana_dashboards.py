@@ -58,6 +58,62 @@ def _detect_prometheus_uid(base: str, headers: dict[str, str]) -> str:
     return str(proms[0]["uid"])
 
 
+_DASH_API = "apis/dashboard.grafana.app/v1beta1/namespaces/{ns}/dashboards"
+
+
+def _detect_namespace(base: str, headers: dict[str, str]) -> str:
+    """Grafana 12+ exposes dashboards via the app-platform API (``stacks-<id>`` in Cloud)."""
+    try:
+        resp = requests.get(f"{base}/api/frontend/settings", headers=headers, timeout=20)
+        ns = str(resp.json().get("namespace") or "") if resp.ok else ""
+    except (requests.RequestException, ValueError):
+        return ""
+    if not ns:
+        return ""
+    probe = requests.get(
+        f"{base}/{_DASH_API.format(ns=ns)}?limit=1", headers=headers, timeout=20
+    )
+    return ns if probe.ok else ""
+
+
+def _publish_app_platform(
+    base: str, headers: dict[str, str], ns: str, dash: dict[str, Any], folder_uid: str
+) -> tuple[bool, str]:
+    """Create or update in place (same uid => same /d/<uid> URL) on Grafana 12+."""
+    uid = str(dash["uid"])
+    url = f"{base}/{_DASH_API.format(ns=ns)}"
+    existing = requests.get(f"{url}/{uid}", headers=headers, timeout=30)
+    metadata: dict[str, Any] = {"name": uid}
+    if existing.ok:
+        cur_meta = existing.json().get("metadata", {})
+        metadata["resourceVersion"] = cur_meta.get("resourceVersion")
+        if cur_meta.get("annotations"):
+            metadata["annotations"] = cur_meta["annotations"]
+    if folder_uid:
+        metadata.setdefault("annotations", {})["grafana.app/folder"] = folder_uid
+    body = {
+        "apiVersion": "dashboard.grafana.app/v1beta1",
+        "kind": "Dashboard",
+        "metadata": metadata,
+        "spec": dash,
+    }
+    if existing.ok:
+        resp = requests.put(f"{url}/{uid}", headers=headers, json=body, timeout=30)
+    else:
+        resp = requests.post(url, headers=headers, json=body, timeout=30)
+    return resp.ok, f"HTTP {resp.status_code} {resp.text[:200]}"
+
+
+def _publish_legacy(
+    base: str, headers: dict[str, str], dash: dict[str, Any], folder_uid: str
+) -> tuple[bool, str]:
+    body: dict[str, Any] = {"dashboard": dash, "overwrite": True, "message": "repo publish"}
+    if folder_uid:
+        body["folderUid"] = folder_uid
+    resp = requests.post(f"{base}/api/dashboards/db", headers=headers, json=body, timeout=30)
+    return resp.ok, f"HTTP {resp.status_code} {resp.text[:200]}"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--folder-uid", default=os.environ.get("GRAFANA_FOLDER_UID", ""))
@@ -75,22 +131,23 @@ def main(argv: list[str] | None = None) -> int:
     if not ds_uid:
         ds_uid = "grafanacloud-prom" if args.dry_run else _detect_prometheus_uid(base, headers)
 
+    namespace = "" if args.dry_run else _detect_namespace(base, headers)
     failures = 0
     for path in sorted(DASHBOARD_DIR.glob("*.json")):
         dash = _rewrite_datasource(json.loads(path.read_text(encoding="utf-8")), ds_uid)
         dash.pop("id", None)
-        body: dict[str, Any] = {"dashboard": dash, "overwrite": True, "message": "repo publish"}
-        if args.folder_uid:
-            body["folderUid"] = args.folder_uid
         if args.dry_run:
             print(f"[dry-run] {path.name} -> uid={dash.get('uid')} datasource={ds_uid}")
             continue
-        resp = requests.post(f"{base}/api/dashboards/db", headers=headers, json=body, timeout=30)
-        if resp.ok:
-            print(f"Published {path.name}: {base}{resp.json().get('url', '')}")
+        if namespace:
+            ok, detail = _publish_app_platform(base, headers, namespace, dash, args.folder_uid)
+        else:
+            ok, detail = _publish_legacy(base, headers, dash, args.folder_uid)
+        if ok:
+            print(f"Published {path.name}: {base}/d/{dash.get('uid')}")
         else:
             failures += 1
-            print(f"FAILED {path.name}: HTTP {resp.status_code} {resp.text[:200]}")
+            print(f"FAILED {path.name}: {detail}")
     return 1 if failures else 0
 
 
