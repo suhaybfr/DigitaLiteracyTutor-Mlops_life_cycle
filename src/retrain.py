@@ -311,6 +311,11 @@ def retrain_cycle(
     gate_failures_total = int(prev.get("retrain_gate_failures_total", 0))
 
     # 1. Load reference training & evaluation frames (with synthetic fallback if DVC data absent)
+    real_data = bool(
+        ref_path and Path(ref_path).exists() and test_path and Path(test_path).exists()
+    )
+    if not real_data:
+        print("[Retrain] WARNING: real train/test partitions missing; using synthetic fallback.")
     if ref_path and Path(ref_path).exists():
         ref_train_df = pd.read_csv(ref_path)
     else:
@@ -499,6 +504,11 @@ def retrain_cycle(
         eval_test_df=eval_test_df,
         live_holdout=live_holdout,
     )
+    comparison["training_data"] = "real" if real_data else "synthetic"
+    if candidate_res["run_id"] and active_uri:
+        comparison["mlflow_run_url"] = _log_comparison_to_mlflow(
+            candidate_res["run_id"], active_uri, comparison
+        )
     pending_approval: Optional[dict[str, Any]] = None
 
     if not gate["passed"]:
@@ -719,6 +729,41 @@ def _compare_champion_and_candidate(
             "candidate": _score_model(candidate_model, live_holdout),
         }
     return out
+
+
+def _log_comparison_to_mlflow(
+    run_id: str, tracking_uri: str, comparison: dict[str, Any]
+) -> Optional[str]:
+    """Attach champion-vs-candidate metrics + an SVG chart to the candidate's MLflow run."""
+    try:
+        from mlflow.entities import Metric
+        from mlflow.tracking import MlflowClient
+
+        from src.comparison_svg import render_comparison_svg
+
+        client = MlflowClient(tracking_uri=tracking_uri)
+        now = int(datetime.now(timezone.utc).timestamp() * 1000)
+        metrics = []
+        for set_key, prefix in (("held_out", "heldout"), ("live_holdout", "live")):
+            block = comparison.get(set_key) or {}
+            for who in ("champion", "candidate"):
+                for k, v in (block.get(who) or {}).items():
+                    if k != "n" and isinstance(v, (int, float)):
+                        metrics.append(Metric(f"cmp_{prefix}_{who}_{k}", float(v), now, 0))
+        if metrics:
+            client.log_batch(run_id, metrics=metrics)
+        client.set_tag(run_id, "compared_with_champion", str(comparison.get("champion_version")))
+        client.set_tag(run_id, "training_data", str(comparison.get("training_data", "real")))
+        svg = render_comparison_svg(comparison)
+        if svg:
+            client.log_text(run_id, svg, "comparison/champion_vs_candidate.svg")
+        exp_id = client.get_run(run_id).info.experiment_id
+        base = tracking_uri.rstrip("/")
+        if base.startswith("http"):
+            return f"{base}/#/experiments/{exp_id}/runs/{run_id}/artifacts"
+    except Exception as exc:
+        print(f"[Retrain] Notice: comparison logging to MLflow skipped ({exc})")
+    return None
 
 
 def _adapt_reference(

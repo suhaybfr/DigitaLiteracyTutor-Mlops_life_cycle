@@ -53,7 +53,11 @@ Thumbs.db
 # Docs, raw/processed datasets, monitoring configs & reports
 docs/
 *.md
-data/
+data/*
+!data/processed/
+data/processed/*
+!data/processed/train.csv
+!data/processed/test.csv
 monitoring/
 reports/*
 !reports/baseline_metrics.json

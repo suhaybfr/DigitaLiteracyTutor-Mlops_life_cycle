@@ -54,6 +54,8 @@ COPY --chown=mlopsuser:mlops sql/                          ./sql/
 COPY --chown=mlopsuser:mlops models/                       ./models/
 COPY --chown=mlopsuser:mlops params.yaml                   ./params.yaml
 COPY --chown=mlopsuser:mlops reports/baseline_metrics.json ./reports/baseline_metrics.json
+# Real DVC train/test partitions (14 MB) so in-cloud retraining uses real data, not synthetic
+COPY --chown=mlopsuser:mlops data/processed/train.csv data/processed/test.csv ./data/processed/
 # Model-selection evidence (fallback when DagsHub MLflow is unreachable)
 COPY --chown=mlopsuser:mlops reports/svm_metrics.json reports/cv_results.csv reports/experiment_results.csv ./reports/
 # Course documents for `python -m app.tutor --index docs/` and POST /tutor/index
