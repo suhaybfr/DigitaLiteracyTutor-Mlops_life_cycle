@@ -443,6 +443,15 @@ class TestModelRegistryWorkflow:
         assert str(client.get_model_version_by_alias(model_name, "champion").version) == "1"
         assert len(client.search_model_versions(f"name='{model_name}'")) == 2
 
+        # 8. Rollback / reset: @champion follows the version from the baseline run
+        from src.register_model import find_baseline_version, set_champion_to_baseline
+
+        set_champion_alias("2", model_name=model_name, tracking_uri=db_uri)
+        assert find_baseline_version(client, model_name) == "1"
+        back = set_champion_to_baseline(model_name=model_name, tracking_uri=db_uri)
+        assert back["champion"] == "1" and back["previous_champion"] == "2"
+        assert str(client.get_model_version_by_alias(model_name, "champion").version) == "1"
+
 
 # ---------------------------------------------------------------------------
 # 6. 11-Feature Drift Monitoring (`src/monitoring.py`)

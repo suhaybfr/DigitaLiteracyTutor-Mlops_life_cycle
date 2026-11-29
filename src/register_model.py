@@ -215,6 +215,31 @@ def set_champion_alias(
     }
 
 
+BASELINE_RUN_NAME = "random_forest_baseline_v2"  # run that produced models/baseline_model.pkl
+
+
+def find_baseline_version(client: MlflowClient, model_name: str = REGISTRY_MODEL_NAME):
+    """Registry version registered from the baseline run (the model served after a rollback)."""
+    matches = [
+        mv
+        for mv in client.search_model_versions(f"name='{model_name}'")
+        if (getattr(mv, "tags", {}) or {}).get("run_name") == BASELINE_RUN_NAME
+    ]
+    return str(min(int(mv.version) for mv in matches)) if matches else None
+
+
+def set_champion_to_baseline(
+    model_name: str = REGISTRY_MODEL_NAME, tracking_uri: str | None = None
+) -> dict[str, Any]:
+    """After a rollback to models/baseline_model.pkl, make @champion name that model too."""
+    active_uri = tracking_uri or setup_mlflow(experiment_name=DEFAULT_EXPERIMENT)
+    client = MlflowClient(tracking_uri=active_uri)
+    version = find_baseline_version(client, model_name)
+    if version is None:
+        return {"model_name": model_name, "skipped": "no registry version from the baseline run"}
+    return set_champion_alias(version, model_name=model_name, tracking_uri=active_uri)
+
+
 def register_and_promote_champion(
     model_name: str = REGISTRY_MODEL_NAME,
     run_id: str | None = None,

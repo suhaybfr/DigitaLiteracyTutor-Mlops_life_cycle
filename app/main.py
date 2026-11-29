@@ -1668,7 +1668,35 @@ def reload_model(body: Optional[ModelReloadRequest] = None):
     )
     if req.model_path and Path(req.model_path).name == Path(DEFAULT_MODEL_PATH).name:
         _record_rollback_to_baseline()
+        _sync_registry_champion_to_baseline()
     return result
+
+
+def _registry_writes_enabled() -> bool:
+    return os.environ.get("MLFLOW_OFFLINE", "0") != "1" and bool(
+        os.environ.get("MLFLOW_TRACKING_USERNAME") and os.environ.get("MLFLOW_TRACKING_PASSWORD")
+    )
+
+
+def _sync_registry_champion_to_baseline() -> None:
+    """Rollback serves baseline_model.pkl, so move DagsHub @champion to its version too.
+
+    Runs in the background (a slow registry must not delay the rollback) and is a no-op
+    offline / without credentials. Failures are logged; serving is unaffected.
+    """
+    if not _registry_writes_enabled():
+        return
+
+    def _run() -> None:
+        try:
+            from src.register_model import set_champion_to_baseline
+
+            res = set_champion_to_baseline()
+            print(f"[INFO] Registry champion after rollback: {res}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[WARN] Registry champion not moved to baseline: {exc}", file=sys.stderr)
+
+    threading.Thread(target=_run, name="registry-rollback", daemon=False).start()
 
 
 def _record_rollback_to_baseline() -> None:
@@ -2506,8 +2534,15 @@ def reset_telemetry_endpoint(
             out["cleared_blob_models_error"] = str(exc)
         # Clean demo @challenger alias & non-baseline MLflow versions (keep baseline @champion)
         try:
+            import mlflow
             from mlflow.tracking import MlflowClient
-            from src.register_model import CHALLENGER_ALIAS, CHAMPION_ALIAS, REGISTRY_MODEL_NAME
+            from src.register_model import (
+                CHALLENGER_ALIAS,
+                CHAMPION_ALIAS,
+                REGISTRY_MODEL_NAME,
+                find_baseline_version,
+                set_champion_alias,
+            )
             from src.utils import setup_mlflow
 
             setup_mlflow(allow_local_fallback=True)
@@ -2517,14 +2552,21 @@ def reset_telemetry_endpoint(
                 mc.delete_registered_model_alias(REGISTRY_MODEL_NAME, CHALLENGER_ALIAS)
             except Exception:
                 pass
-            # Restore @champion to baseline v3 if present and delete demo versions > 3
+            # @champion -> the version from the baseline run (what a rollback serves);
+            # historical versions 1-3 are always kept, later demo versions are deleted
             versions = mc.search_model_versions(f"name='{REGISTRY_MODEL_NAME}'")
             v_nums = {int(v.version) for v in versions}
-            baseline_ver = "3" if 3 in v_nums else (str(min(v_nums)) if v_nums else None)
+            baseline_ver = find_baseline_version(mc, REGISTRY_MODEL_NAME)
+            if baseline_ver is None:  # previous behaviour when no version is tagged baseline
+                baseline_ver = "3" if 3 in v_nums else (str(min(v_nums)) if v_nums else None)
             if baseline_ver:
-                mc.set_registered_model_alias(REGISTRY_MODEL_NAME, CHAMPION_ALIAS, baseline_ver)
+                set_champion_alias(
+                    baseline_ver,
+                    model_name=REGISTRY_MODEL_NAME,
+                    tracking_uri=mlflow.get_tracking_uri(),
+                )
             deleted_mlflow = []
-            keep_max = int(baseline_ver) if baseline_ver else 3
+            keep_max = max(3, int(baseline_ver)) if baseline_ver else 3
             for mv in versions:
                 if int(mv.version) > keep_max:
                     mc.delete_model_version(REGISTRY_MODEL_NAME, mv.version)

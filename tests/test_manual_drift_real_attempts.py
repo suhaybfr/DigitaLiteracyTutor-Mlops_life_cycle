@@ -199,3 +199,28 @@ def test_c7_counts_labelled_manual_outcomes_but_not_unlabelled_diagnostics(clien
     assert body["excluded_non_real_rows"] == 46
     (analysed,) = spy_monitoring
     assert len(analysed) == 6 and "simulator_drifted" not in set(analysed["source"])
+
+
+def test_rollback_moves_registry_champion_only_when_configured(client, monkeypatch):
+    """Rollback to baseline syncs DagsHub @champion in the background; offline it's a no-op."""
+    if not (REPO_ROOT / "models" / "baseline_model.pkl").exists():
+        pytest.skip("needs the DVC baseline model")
+    import threading
+
+    import src.register_model as reg
+
+    calls: list = []
+    monkeypatch.setattr(reg, "set_champion_to_baseline", lambda: calls.append(1) or {})
+    body = {"model_path": "models/baseline_model.pkl"}
+
+    assert client.post("/model/reload", json=body).status_code == 200
+    assert calls == []  # MLFLOW_OFFLINE=1 in the test env: never touches the registry
+
+    monkeypatch.setenv("MLFLOW_OFFLINE", "0")
+    monkeypatch.setenv("MLFLOW_TRACKING_USERNAME", "u")
+    monkeypatch.setenv("MLFLOW_TRACKING_PASSWORD", "p")
+    assert client.post("/model/reload", json=body).status_code == 200
+    for t in threading.enumerate():
+        if t.name == "registry-rollback":
+            t.join(timeout=5)
+    assert calls == [1]
