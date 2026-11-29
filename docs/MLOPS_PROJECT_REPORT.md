@@ -49,7 +49,7 @@ flowchart LR
 |---|---|---|
 | **Serving Compute** | Azure Container Apps (`student-performance-api`, `uaenorth`) | Autoscaling HTTPS FastAPI inference & RAG service (`minReplicas: 0` scale-to-zero, `maxReplicas: 2`) |
 | **Scheduled Retraining** | Azure Container Apps Job (`student-retrain-worker`, `mlops-jobs-env`) | Out-of-band retraining every 6 hours (`0 */6 * * *`) in Shadow Challenger Mode |
-| **Operational DB & Feature Store** | Supabase PostgreSQL (`ap-southeast-2`) | 7 tables: `students`, `assessment_items`, `interaction_events`, `drift_snapshots`, `retrain_runs`, `rag_documents`, `rag_chunks` |
+| **Operational DB & Feature Store** | Supabase PostgreSQL (`ap-south-1` Mumbai, co-located near Azure `uaenorth`) | 7 tables: `students`, `assessment_items`, `interaction_events`, `drift_snapshots`, `retrain_runs`, `rag_documents`, `rag_chunks` |
 | **Vector Database & PDF Store** | Supabase `pgvector(384)` + Supabase Storage (`course-pdfs`) | Persistent 384-dimensional cosine-similarity RAG retrieval and course handout PDF storage |
 | **Model Artifact Store** | Azure Blob Storage (`mlopsmodels77144b/models`) | Durable versioned `.pkl` champion & challenger storage (immutable `baseline_model.pkl`) |
 | **Experiment Tracking & Registry** | DAGsHub MLflow + DVC | Full run lineage (`ModelSignature`, `input_example`, `.pkl` + `model/` bundle), `@champion` / `@challenger` aliases, DVC dataset/model versioning |
@@ -164,6 +164,7 @@ flowchart LR
   - The OTLP pusher now pushes **immediately** (1 s debounce) after any state change (simulate, drift check, retrain, reload, reset), with a 10 s background interval instead of 20 s.
   - Dashboard query windows shrank from 5–10 min to 1–2 min, and the default time range is the last 30 minutes, so a demo action shows up within seconds rather than as a sliver on a 6-hour chart.
   - `scripts/publish_grafana_dashboards.py` publishes both dashboards to Grafana Cloud in one command and remaps the datasource UID.
+- **Database co-located with the API:** Supabase moved from Sydney (`ap-southeast-2`) to Mumbai (`ap-south-1`), next to the Azure `uaenorth` API. Postgres-bound routes dropped from seconds to a few hundred milliseconds: `GET /tutor/documents` p95 4.97 s → p50 250 ms, `GET /telemetry/summary` 2.61 s → 250 ms, `GET /features/student/{id}` 1.84 s → 112 ms. A pooled query now takes about 55 ms.
 - **Deep links:** `/tutor/#drift` and `/tutor/#latency` open a tab directly, which is useful for demos.
 
 ---
