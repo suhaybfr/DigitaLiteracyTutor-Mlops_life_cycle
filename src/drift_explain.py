@@ -16,17 +16,136 @@ The 11 ``ENGINEERED_FEATURES`` are only read, never altered.
 from __future__ import annotations
 
 import math
+import os
+import threading
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
-from scipy.stats import ks_2samp
+from scipy.stats import chi2_contingency, ks_2samp
 
 KS_PRACTICAL_MIN = 0.10
+BINARY_EFFECT_MIN = 0.10  # absolute change in the share of 1s for 0/1 features
 P_VALUE_ALPHA = 0.05
 DATASET_DRIFT_SHARE = 0.30
 F1_DROP_THRESHOLD = 0.05
+MIN_RELIABLE_ROWS = 30
 HIST_BINS = 8
+_BASELINE_MODEL = Path(__file__).resolve().parent.parent / "models" / "baseline_model.pkl"
+
+
+def drift_alarm_threshold() -> float:
+    """Model-weighted drift share that raises the dataset-level alarm (``DRIFT_ALARM_SHARE``)."""
+    try:
+        return float(os.environ.get("DRIFT_ALARM_SHARE", DATASET_DRIFT_SHARE))
+    except ValueError:
+        return DATASET_DRIFT_SHARE
+
+
+# ---------------------------------------------------------------------------
+# Per-feature statistical test (single source of truth for every drift decision)
+# ---------------------------------------------------------------------------
+
+
+def is_binary_feature(ref: np.ndarray, cur: np.ndarray) -> bool:
+    values = np.unique(np.concatenate([ref, cur]))
+    return len(values) <= 2 and set(values.tolist()) <= {0.0, 1.0}
+
+
+def feature_drift_test(ref: np.ndarray, cur: np.ndarray) -> dict[str, Any]:
+    """Two-sample drift test with a practical effect-size floor.
+
+    * continuous features -> Kolmogorov-Smirnov; effect = KS statistic (0-1)
+    * 0/1 features        -> chi-square on the 2x2 table; effect = |change in share of 1s|
+
+    KS assumes a continuous distribution and is badly conservative on 0/1 data, which is
+    why binary flags (bottom_hint, is_rapid_guess, is_skill_unmapped) get chi-square.
+    A feature drifts only if the change is significant (p < 0.05) AND large enough to
+    matter, so huge samples cannot flag trivial differences.
+    """
+    ref = np.asarray(ref, dtype=float)
+    cur = np.asarray(cur, dtype=float)
+    if len(ref) == 0 or len(cur) == 0:
+        return {"test": "none", "effect": 0.0, "p_value": 1.0, "drifted": False}
+    if is_binary_feature(ref, cur):
+        p_ref, p_cur = float(np.mean(ref)), float(np.mean(cur))
+        effect = abs(p_cur - p_ref)
+        table = np.array(
+            [[np.sum(ref == 0), np.sum(ref == 1)], [np.sum(cur == 0), np.sum(cur == 1)]]
+        )
+        if (table.sum(axis=0) == 0).any():
+            p_val = 1.0  # both samples constant and identical
+        else:
+            p_val = float(chi2_contingency(table)[1])
+        return {
+            "test": "chi2",
+            "effect": round(effect, 4),
+            "p_value": round(p_val, 6),
+            "drifted": bool(p_val < P_VALUE_ALPHA and effect >= BINARY_EFFECT_MIN),
+        }
+    res = ks_2samp(ref, cur)
+    stat, p_val = float(res.statistic), float(res.pvalue)
+    return {
+        "test": "ks",
+        "effect": round(stat, 4),
+        "p_value": round(p_val, 6),
+        "drifted": bool(p_val < P_VALUE_ALPHA and stat >= KS_PRACTICAL_MIN),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Model-importance weights (drift only matters where the model looks)
+# ---------------------------------------------------------------------------
+
+_weights_lock = threading.Lock()
+_weights_cache: dict[str, dict[str, float]] = {}
+
+
+def model_importance_weights(
+    features: list[str], model: Any = None, model_path: Optional[str | Path] = None
+) -> dict[str, float]:
+    """Normalised feature importances of the serving model (equal weights as fallback)."""
+    path = Path(model_path) if model_path else _BASELINE_MODEL
+    key = f"{path}:{id(model) if model is not None else 'file'}"
+    with _weights_lock:
+        cached = _weights_cache.get(key)
+    if cached is None:
+        raw: Optional[np.ndarray] = None
+        try:
+            est = model
+            if est is None and path.exists():
+                import joblib
+
+                est = joblib.load(path)
+            if est is not None and hasattr(est, "steps"):
+                est = est.steps[-1][1]
+            if est is not None and hasattr(est, "feature_importances_"):
+                raw = np.asarray(est.feature_importances_, dtype=float)
+            elif est is not None and hasattr(est, "coef_"):
+                raw = np.abs(np.asarray(est.coef_, dtype=float)).ravel()
+            names = list(getattr(est, "feature_names_in_", [])) if est is not None else []
+        except Exception:
+            raw, names = None, []
+        cached = {}
+        if raw is not None and len(raw) and raw.sum() > 0:
+            from src.features import ENGINEERED_FEATURES
+
+            names = names or list(ENGINEERED_FEATURES)[: len(raw)]
+            cached = {n: float(v) for n, v in zip(names, raw)}
+        with _weights_lock:
+            _weights_cache[key] = cached
+    subset = {f: cached.get(f, 0.0) for f in features}
+    total = sum(subset.values())
+    if total <= 0:
+        return {f: 1.0 / len(features) for f in features} if features else {}
+    return {f: v / total for f, v in subset.items()}
+
+
+def reset_weight_cache() -> None:
+    with _weights_lock:
+        _weights_cache.clear()
+
 
 # +1: higher values mean the student is struggling more; -1: higher means more mastery.
 _STRUGGLE_DIRECTION: dict[str, int] = {
@@ -163,8 +282,8 @@ def explain_feature(
             "impact": "none",
         }
 
-    res = ks_2samp(ref, cur)
-    ks_stat, p_val = float(res.statistic), float(res.pvalue)
+    test = feature_drift_test(ref, cur)
+    ks_stat, p_val = float(test["effect"]), float(test["p_value"])
     ref_mean, cur_mean = float(np.mean(ref)), float(np.mean(cur))
     log_kind = copy["kind"] in ("log_count", "log_ms")
     # Log features read better as a "typical" (median) value than a mean of logs
@@ -173,7 +292,7 @@ def explain_feature(
 
     delta = cur_mean - ref_mean
     direction = _STRUGGLE_DIRECTION.get(feature, 0)
-    meaningful = engine_drifted or (ks_stat >= KS_PRACTICAL_MIN and p_val < P_VALUE_ALPHA)
+    meaningful = engine_drifted or bool(test["drifted"])
     if not meaningful or abs(delta) < 1e-9 or direction == 0:
         impact = "neutral" if meaningful else "none"
     else:
@@ -193,6 +312,7 @@ def explain_feature(
         "name": copy["name"],
         "drifted": bool(engine_drifted),
         "ks_stat": round(ks_stat, 4),
+        "test": test["test"],
         "p_value": round(p_val, 6),
         # Kept for backward compatibility with older UI/clients: always the KS statistic
         "drift_score": round(ks_stat, 4),
@@ -226,10 +346,13 @@ def build_feature_details(
 
 def build_drift_narrative(drift: dict[str, Any], window_rows: int = 0) -> dict[str, Any]:
     """Summarise a stored drift summary into a verdict, reasons, and a next step."""
+    alarm = float(drift.get("alarm_threshold") or drift_alarm_threshold())
     thresholds = {
         "ks_practical_min": KS_PRACTICAL_MIN,
+        "binary_effect_min": BINARY_EFFECT_MIN,
         "p_value_alpha": P_VALUE_ALPHA,
-        "dataset_drift_share": DATASET_DRIFT_SHARE,
+        "dataset_drift_share": alarm,
+        "weighted_by_model_importance": True,
         "f1_drop": float((drift.get("model_drift") or {}).get("f1_drop_threshold", 0.05)),
     }
     details: dict[str, dict] = drift.get("feature_details") or {}
@@ -252,6 +375,8 @@ def build_drift_narrative(drift: dict[str, Any], window_rows: int = 0) -> dict[s
         key=lambda f: -float(details[f].get("ks_stat", details[f].get("drift_score", 0)) or 0),
     )
     share = float(drift.get("drift_share", len(drifted) / max(total, 1)))
+    weighted = float(drift.get("weighted_drift_share", share))
+    n_cur = int(drift.get("n_current") or 0)
     md = drift.get("model_drift") or {}
     model_drift = bool(md.get("model_drift_detected"))
     toward_struggle = [f for f in drifted if details[f].get("impact") == "toward_struggling"]
@@ -297,8 +422,8 @@ def build_drift_narrative(drift: dict[str, Any], window_rows: int = 0) -> dict[s
     elif drift.get("dataset_drifted"):
         status = "input_drift"
         headline = (
-            f"Input drift: {len(drifted)} of {total} features shifted ({share:.0%} ≥ "
-            f"{DATASET_DRIFT_SHARE:.0%} threshold)"
+            f"Input drift: features carrying {weighted:.0%} of the model's decision weight "
+            f"shifted ({len(drifted)} of {total} features; alarm at {alarm:.0%})"
         )
         summary = (
             f"{cohort}. Accuracy has not measurably dropped yet, but the model is now "
@@ -311,10 +436,14 @@ def build_drift_narrative(drift: dict[str, Any], window_rows: int = 0) -> dict[s
     elif drifted:
         status = "watch"
         headline = (
-            f"Minor shift: {len(drifted)} of {total} features moved (below the "
-            f"{DATASET_DRIFT_SHARE:.0%} alarm threshold)"
+            f"Minor shift: {len(drifted)} of {total} features moved, but they carry only "
+            f"{weighted:.0%} of the model's decision weight (alarm at {alarm:.0%})"
         )
-        summary = "A few signals moved, but not enough to call the whole dataset drifted."
+        summary = (
+            "The features that moved are ones the model barely relies on, so predictions are "
+            "unlikely to be affected. This is typical when real students use the quiz: their "
+            "practice history and the question bank differ from the training population."
+        )
         recommendation = "No action needed. Keep monitoring as more traffic arrives."
     else:
         status = "stable"
@@ -325,8 +454,14 @@ def build_drift_narrative(drift: dict[str, Any], window_rows: int = 0) -> dict[s
         )
         recommendation = "No action needed. Inject a Drifted cohort to see detection work."
 
+    if 0 < n_cur < MIN_RELIABLE_ROWS:
+        reasons.append(
+            f"Only {n_cur} live rows: the tests have little statistical power at this size, "
+            "so treat this verdict as indicative and re-check with more traffic."
+        )
     return {
         "status": status,
+        "weighted_drift_share": round(weighted, 4),
         "headline": headline,
         "summary": summary,
         "reasons": reasons,

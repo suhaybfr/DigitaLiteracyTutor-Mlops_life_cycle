@@ -4,7 +4,7 @@
   "uid": "student-perf-mlops",
   "timezone": "browser",
   "schemaVersion": 38,
-  "version": 6,
+  "version": 7,
   "refresh": "5s",
   "time": {
     "from": "now-30m",
@@ -269,12 +269,12 @@
     },
     {
       "id": 18,
-      "title": "Dataset Drift Share",
-      "description": "Fraction of 11 features whose live distribution differs significantly from the active reference (KS p<0.05 & stat>=0.10). Threshold >= 30% triggers retraining.",
+      "title": "Model-weighted Drift Share",
+      "description": "Share of the serving model's feature-importance weight carried by drifted features (KS for continuous, chi-square for 0/1 flags; p<0.05 and effect>=0.10). Alarm and retrain trigger at >= 30%.",
       "type": "gauge",
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "gridPos": {"h": 7, "w": 5, "x": 0, "y": 25},
-      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "data_drift_share", "legendFormat": "Drift Share"}],
+      "targets": [{"datasource": {"type": "prometheus", "uid": "prometheus"}, "expr": "data_drift_weighted_share", "legendFormat": "Weighted drift share"}],
       "fieldConfig": {
         "defaults": {
           "min": 0,

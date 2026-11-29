@@ -400,8 +400,10 @@ def retrain_cycle(
         (drift_summary.get("model_drift") or {}).get("model_drift_detected", False)
     )
 
+    # Model-weighted share: drift only in features the model ignores is not a retrain reason
+    weighted_share = float(drift_summary.get("weighted_drift_share", drift_share))
     should_retrain = bool(
-        force or dataset_drifted or model_drift_detected or (drift_share >= drift_threshold)
+        force or dataset_drifted or model_drift_detected or (weighted_share >= drift_threshold)
     )
     if not should_retrain:
         status_payload = {

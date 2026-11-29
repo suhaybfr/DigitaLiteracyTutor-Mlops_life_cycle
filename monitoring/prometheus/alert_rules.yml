@@ -55,13 +55,13 @@ groups:
 
       # ── Data drift detected ────────────────────────────────────────────────
       - alert: HighDataDriftDetected
-        expr: data_drift_share >= 0.3 or dataset_drifted == 1
+        expr: dataset_drifted == 1 or data_drift_weighted_share >= 0.3
         for: 1m
         labels:
           severity: warning
         annotations:
-          summary: "High feature data drift detected (>= 30%)"
-          description: "Monitoring detected >= 30% drifted features across the 11 engineered features; trigger retraining."
+          summary: "Input drift: drifted features carry >= 30% of the model's decision weight"
+          description: "Live students shifted in features the serving model relies on (KS / chi-square per feature, weighted by feature importance). Review the drift run in DagsHub and consider a retrain."
 
       # ── Model / concept drift detected ─────────────────────────────────────
       - alert: ModelPerformanceDegraded

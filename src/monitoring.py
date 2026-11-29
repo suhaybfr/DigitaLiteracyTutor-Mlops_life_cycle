@@ -1,22 +1,13 @@
-"""Monitoring module — data drift & model performance drift detection.
+"""Phase 3: data drift & model performance drift monitoring for the 11-feature model.
 
-Computes statistical drift across all 11 canonical ``ENGINEERED_FEATURES``
-defined in ``src.features`` between the training reference distribution and
-incoming prediction batches. Uses Evidently AI when installed, with a built-in
-two-sample Kolmogorov-Smirnov (``scipy.stats.ks_2samp``) fallback so drift
-reports (HTML + JSON) work cleanly across all Python versions.
+One decision engine everywhere (CI, local, cloud): per-feature SciPy tests
+(Kolmogorov-Smirnov for continuous features, chi-square for 0/1 flags) with a
+practical effect-size floor, combined into a *model-importance-weighted* drift share
+(``src.drift_explain``). Evidently, when installed, only renders a richer HTML report.
 
-When a trained model artifact is provided (``--model``), it also evaluates
-model/concept drift (F1, Accuracy, ROC-AUC, and struggling-student Class-0
-Recall degradation) and generates an Evidently ``ClassificationPreset`` report.
-
-Results are written to ``reports/drift/`` as HTML + JSON (including
-``latest_drift_summary.json`` for Prometheus/Grafana ingestion).
-
-Usage (standalone):
-    python -m src.monitoring --ref data/processed/train.csv \
-                             --cur data/processed/test.csv \
-                             --no-mlflow
+``evaluate_model_drift`` compares the active model's Accuracy / F1 / struggling-student
+(Class-0) recall on a labelled live window against the reference, and every check can be
+logged to DagsHub MLflow (metrics + per-feature distribution chart).
 """
 
 from __future__ import annotations
@@ -26,6 +17,7 @@ from datetime import datetime, timezone
 import html as html_lib
 import json
 import os
+import threading
 from pathlib import Path
 import sys
 from typing import Optional
@@ -38,7 +30,6 @@ if not __package__:
 import joblib  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from scipy.stats import ks_2samp  # noqa: E402
 
 from src.evaluation import (  # noqa: E402
     classification_metrics,
@@ -97,52 +88,53 @@ def _load_evidently_components():
     return None, None, None, None
 
 
-def _compute_ks_fallback_report(
+def _scipy_drift_report(
     reference_df: pd.DataFrame,
     current_df: pd.DataFrame,
     shared_features: list[str],
-    alpha: float = 0.05,
-    dataset_drift_threshold: float = 0.3,
+    weights: dict[str, float],
 ) -> tuple[dict, str]:
-    """Deterministic KS two-sample drift fallback when Evidently is not installed."""
-    drift_by_columns: dict[str, dict] = {}
-    drifted_count = 0
+    """The production drift decision (identical in CI, locally, and in the cloud).
 
+    Per feature: KS (continuous) or chi-square (0/1 flags), drifted only when p < 0.05 AND
+    the effect clears a practical floor. Dataset alarm: the *model-importance-weighted*
+    share of drifted features reaches ``DRIFT_ALARM_SHARE`` (default 0.30), so shifts in
+    features the model barely uses (e.g. practice count) cannot raise the alarm alone.
+    """
+    from src.drift_explain import drift_alarm_threshold, feature_drift_test
+
+    drift_by_columns: dict[str, dict] = {}
     for col in shared_features:
         ref_vals = pd.to_numeric(reference_df[col], errors="coerce").dropna().to_numpy()
         cur_vals = pd.to_numeric(current_df[col], errors="coerce").dropna().to_numpy()
-        if len(ref_vals) == 0 or len(cur_vals) == 0:
-            stat, p_val, drifted = 0.0, 1.0, False
-        else:
-            res = ks_2samp(ref_vals, cur_vals)
-            stat, p_val = float(res.statistic), float(res.pvalue)
-            # Require both statistical significance and practical KS effect (>= 0.10)
-            drifted = bool(p_val < alpha and stat >= 0.10)
-        if drifted:
-            drifted_count += 1
+        t = feature_drift_test(ref_vals, cur_vals)
         drift_by_columns[col] = {
             "column_name": col,
-            "stattest_name": "ks_2samp",
-            "drift_score": round(stat, 6),
-            "p_value": round(p_val, 6),
+            "stattest_name": {"ks": "ks_2samp", "chi2": "chi_square"}.get(t["test"], t["test"]),
+            "drift_score": float(t["effect"]),
+            "p_value": float(t["p_value"]),
+            "weight": round(float(weights.get(col, 0.0)), 6),
             "ref_mean": round(float(np.mean(ref_vals)), 4) if len(ref_vals) else None,
             "cur_mean": round(float(np.mean(cur_vals)), 4) if len(cur_vals) else None,
-            "drift_detected": drifted,
+            "drift_detected": bool(t["drifted"]),
         }
 
-    drift_share = float(drifted_count / len(shared_features)) if shared_features else 0.0
-    dataset_drift = bool(drift_share >= dataset_drift_threshold)
-
+    drifted = [c for c, v in drift_by_columns.items() if v["drift_detected"]]
+    drift_share = len(drifted) / len(shared_features) if shared_features else 0.0
+    weighted_share = float(sum(weights.get(c, 0.0) for c in drifted))
+    alarm = drift_alarm_threshold()
     report_dict = {
-        "engine": "scipy_ks_fallback",
+        "engine": "scipy",
         "metrics": [
             {
                 "metric": "DataDriftTable",
                 "result": {
                     "number_of_columns": len(shared_features),
-                    "number_of_drifted_columns": drifted_count,
+                    "number_of_drifted_columns": len(drifted),
                     "share_of_drifted_columns": round(drift_share, 6),
-                    "dataset_drift": dataset_drift,
+                    "weighted_drift_share": round(weighted_share, 6),
+                    "drift_alarm_threshold": alarm,
+                    "dataset_drift": bool(weighted_share >= alarm),
                     "drift_by_columns": drift_by_columns,
                 },
             }
@@ -150,24 +142,45 @@ def _compute_ks_fallback_report(
     }
 
     rows_html = "\n".join(
-        f"<tr><td>{html_lib.escape(col)}</td>"
-        f"<td>{info['drift_score']:.4f}</td>"
-        f"<td>{info['p_value']:.4g}</td>"
-        f"<td>{info['ref_mean']}</td>"
-        f"<td>{info['cur_mean']}</td>"
+        f"<tr><td>{html_lib.escape(col)}</td><td>{info['stattest_name']}</td>"
+        f"<td>{info['drift_score']:.4f}</td><td>{info['p_value']:.4g}</td>"
+        f"<td>{info['weight']:.1%}</td><td>{info['ref_mean']}</td><td>{info['cur_mean']}</td>"
         f"<td>{'DRIFTED' if info['drift_detected'] else 'OK'}</td></tr>"
         for col, info in drift_by_columns.items()
     )
     html_doc = (
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<title>Data Drift Report</title></head><body>"
-        f"<h1>Data Drift Summary (drift share: {drift_share:.2%})</h1>"
+        f"<h1>Data drift: {weighted_share:.1%} of model weight drifted "
+        f"({len(drifted)}/{len(shared_features)} features)</h1>"
         "<table border='1' cellpadding='6' cellspacing='0'>"
-        "<tr><th>Feature</th><th>KS Statistic</th><th>p-value</th>"
-        "<th>Ref Mean</th><th>Cur Mean</th><th>Status</th></tr>"
+        "<tr><th>Feature</th><th>Test</th><th>Effect</th><th>p-value</th>"
+        "<th>Model weight</th><th>Ref Mean</th><th>Cur Mean</th><th>Status</th></tr>"
         f"{rows_html}</table></body></html>\n"
     )
     return report_dict, html_doc
+
+
+def _render_evidently_html(
+    reference_df: pd.DataFrame, current_df: pd.DataFrame, features: list[str], html_path: str
+) -> bool:
+    """Optional rich HTML report via Evidently (visual only; never makes the decision)."""
+    Report, DataDriftPreset, _, ColumnMapping = _load_evidently_components()
+    if Report is None or DataDriftPreset is None:
+        return False
+    try:
+        mapping = ColumnMapping(numerical_features=features) if ColumnMapping else None
+        report = Report(metrics=[DataDriftPreset()])
+        report.run(
+            reference_data=reference_df[features],
+            current_data=current_df[features],
+            column_mapping=mapping,
+        )
+        report.save_html(html_path)
+        return True
+    except Exception as exc:
+        print(f"[Monitoring] Notice: Evidently HTML report skipped ({exc})")
+        return False
 
 
 def _extract_drift_summary(report_dict: dict) -> dict:
@@ -184,6 +197,9 @@ def _extract_drift_summary(report_dict: dict) -> dict:
             if "share_of_drifted_columns" in result:
                 summary["drift_share"] = float(result["share_of_drifted_columns"])
                 summary["dataset_drifted"] = bool(result.get("dataset_drift", False))
+                summary["weighted_drift_share"] = float(
+                    result.get("weighted_drift_share", result["share_of_drifted_columns"])
+                )
             drift_by_col = result.get("drift_by_columns", {})
             for col, col_result in drift_by_col.items():
                 if col in FEATURE_COLS:
@@ -281,6 +297,7 @@ def compute_drift_report(
     tag: Optional[str] = None,
     log_to_mlflow: bool = False,
     _save_to_db: bool = True,
+    feature_weights: Optional[dict[str, float]] = None,
 ) -> dict:
     """Generate a data-drift report across the 11 engineered features."""
     os.makedirs(output_dir, exist_ok=True)
@@ -297,36 +314,18 @@ def compute_drift_report(
     html_path = os.path.join(output_dir, f"drift_report_{tag}.html")
     json_path = os.path.join(output_dir, f"drift_report_{tag}.json")
 
-    Report, DataDriftPreset, _, ColumnMapping = _load_evidently_components()
-    if Report is not None and DataDriftPreset is not None:
-        has_target = TARGET_COL in reference_df.columns and TARGET_COL in current_df.columns
-        cols = shared_features + ([TARGET_COL] if has_target else [])
-        mapping = None
-        if ColumnMapping is not None:
-            try:
-                mapping = ColumnMapping(
-                    target=TARGET_COL if has_target else None,
-                    numerical_features=shared_features,
-                )
-            except Exception:
-                mapping = None
+    from src.drift_explain import MIN_RELIABLE_ROWS, model_importance_weights
 
-        report = Report(metrics=[DataDriftPreset()])
-        report.run(
-            reference_data=reference_df[cols],
-            current_data=current_df[cols],
-            column_mapping=mapping,
-        )
-        report.save_html(html_path)
-        report_dict = report.as_dict()
-        engine = "evidently"
-    else:
-        report_dict, html_doc = _compute_ks_fallback_report(
-            reference_df, current_df, shared_features
-        )
+    weights = feature_weights or model_importance_weights(shared_features)
+    report_dict, html_doc = _scipy_drift_report(
+        reference_df, current_df, shared_features, weights
+    )
+    engine = "scipy"
+    html_engine = "evidently"
+    if not _render_evidently_html(reference_df, current_df, shared_features, html_path):
+        html_engine = "basic"
         with open(html_path, "w", encoding="utf-8") as f:
             f.write(html_doc)
-        engine = "scipy_ks_fallback"
 
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(report_dict, f, indent=2, default=str)
@@ -334,6 +333,12 @@ def compute_drift_report(
     drift_results = _extract_drift_summary(report_dict)
     drifted_count = sum(1 for v in drift_results["feature_drift"].values() if v)
     drift_results["engine"] = engine
+    drift_results["html_engine"] = html_engine
+    drift_results["feature_weights"] = {k: round(v, 6) for k, v in weights.items()}
+    drift_results["alarm_threshold"] = report_dict["metrics"][0]["result"]["drift_alarm_threshold"]
+    drift_results["n_reference"] = int(len(reference_df))
+    drift_results["n_current"] = int(len(current_df))
+    drift_results["low_sample"] = bool(len(current_df) < MIN_RELIABLE_ROWS)
     drift_results["evaluated_features"] = shared_features
     drift_results["total_features_checked"] = len(shared_features)
     drift_results["drifted_features_count"] = drifted_count
@@ -346,6 +351,8 @@ def compute_drift_report(
     feature_details = build_feature_details(
         reference_df, current_df, shared_features, drift_results["feature_drift"]
     )
+    for col, d in feature_details.items():
+        d["weight"] = round(float(weights.get(col, 0.0)), 4)
     drift_results["feature_details"] = feature_details
 
     summary_payload = {
@@ -353,7 +360,13 @@ def compute_drift_report(
         "tag": tag,
         "engine": engine,
         "drift_share": drift_results["drift_share"],
+        "weighted_drift_share": drift_results.get("weighted_drift_share", 0.0),
+        "alarm_threshold": drift_results["alarm_threshold"],
         "dataset_drifted": drift_results["dataset_drifted"],
+        "n_reference": drift_results["n_reference"],
+        "n_current": drift_results["n_current"],
+        "low_sample": drift_results["low_sample"],
+        "html_engine": html_engine,
         "drifted_features_count": drifted_count,
         "total_features_checked": len(shared_features),
         "feature_drift": drift_results["feature_drift"],
@@ -369,7 +382,8 @@ def compute_drift_report(
 
     print(f"[Monitoring] Engine: {engine} | Drift report written to {html_path}")
     print(
-        f"[Monitoring] Drift share: {drift_results['drift_share']:.2%} "
+        f"[Monitoring] Drift share: {drift_results['drift_share']:.2%} of features, "
+        f"{drift_results.get('weighted_drift_share', 0.0):.2%} of model weight "
         f"({len(shared_features)} engineered features checked)"
     )
     for feat, drifted in drift_results["feature_drift"].items():
@@ -559,6 +573,13 @@ def run_full_monitoring(
     """
     tag = tag or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     will_eval_model = bool(model_path and os.path.exists(model_path))
+    from src.drift_explain import model_importance_weights
+
+    # Weight drift by what the *serving* model relies on (baseline importances otherwise)
+    weights = model_importance_weights(
+        [c for c in FEATURE_COLS if c in reference_df.columns and c in current_df.columns],
+        model_path=model_path if will_eval_model else None,
+    )
     drift_results = compute_drift_report(
         reference_df,
         current_df,
@@ -566,6 +587,7 @@ def run_full_monitoring(
         tag=tag,
         log_to_mlflow=False,
         _save_to_db=not will_eval_model,
+        feature_weights=weights,
     )
 
     model_drift = None
@@ -603,7 +625,100 @@ def run_full_monitoring(
     if alert:
         _page_on_drift(drift_results, model_drift, tag)
 
+    try:
+        with open(drift_results["latest_summary_path"], "r", encoding="utf-8") as f:
+            log_drift_check_to_mlflow(json.load(f))
+    except Exception as exc:
+        print(f"[Monitoring] Notice: drift run logging skipped ({exc})")
+
     return drift_results
+
+
+def drift_mlflow_logging_enabled() -> bool:
+    """Log each drift check to DagsHub only when credentials exist and not offline/CI."""
+    if os.environ.get("MLFLOW_OFFLINE", "").strip() == "1":
+        return False
+    if os.environ.get("DRIFT_MLFLOW_LOGGING", "1").strip() == "0":
+        return False
+    return bool(
+        os.environ.get("MLFLOW_TRACKING_USERNAME", "").strip()
+        and os.environ.get("MLFLOW_TRACKING_PASSWORD", "").strip()
+    )
+
+
+def log_drift_check_to_mlflow(summary: dict, background: bool = True) -> Optional[threading.Thread]:
+    """Record a drift check as an MLflow run in ``student_performance_monitoring``.
+
+    Logs per-feature effect / p-value / drifted flags, the weighted and unweighted shares,
+    model-drift metrics, the per-feature distribution chart (SVG, shown inline by DagsHub),
+    and the JSON/HTML reports. Uses the thread-safe ``MlflowClient`` API off the request
+    path; failures never affect the drift check itself.
+    """
+    if not drift_mlflow_logging_enabled():
+        return None
+
+    def _run() -> None:
+        try:
+            from mlflow.entities import Metric
+            from mlflow.tracking import MlflowClient
+
+            from src.comparison_svg import render_drift_svg
+            from src.utils import DAGSHUB_MLFLOW_URI
+
+            uri = os.environ.get("MLFLOW_TRACKING_URI", "").strip() or DAGSHUB_MLFLOW_URI
+            client = MlflowClient(tracking_uri=uri)
+            exp = client.get_experiment_by_name(MONITORING_EXPERIMENT)
+            exp_id = exp.experiment_id if exp else client.create_experiment(MONITORING_EXPERIMENT)
+            md = summary.get("model_drift") or {}
+            run = client.create_run(
+                exp_id,
+                run_name=f"drift_{summary.get('tag', 'check')}",
+                tags={
+                    "kind": "drift_check",
+                    "check": str(summary.get("tag", "")),
+                    "engine": str(summary.get("engine", "scipy")),
+                    "dataset_drifted": str(bool(summary.get("dataset_drifted"))).lower(),
+                    "model_drift_detected": str(bool(md.get("model_drift_detected"))).lower(),
+                },
+            )
+            rid = run.info.run_id
+            now = int(datetime.now(timezone.utc).timestamp() * 1000)
+            vals: dict[str, float] = {
+                "drift_share": float(summary.get("drift_share", 0.0)),
+                "weighted_drift_share": float(summary.get("weighted_drift_share", 0.0)),
+                "drifted_features": float(summary.get("drifted_features_count", 0)),
+                "dataset_drifted": 1.0 if summary.get("dataset_drifted") else 0.0,
+                "n_current": float(summary.get("n_current", 0)),
+                "n_reference": float(summary.get("n_reference", 0)),
+            }
+            for feat, d in (summary.get("feature_details") or {}).items():
+                vals[f"effect_{feat}"] = float(d.get("ks_stat", 0.0))
+                vals[f"pvalue_{feat}"] = float(d.get("p_value", 1.0))
+                vals[f"drifted_{feat}"] = 1.0 if d.get("drifted") else 0.0
+            if md:
+                vals["model_drift_detected"] = 1.0 if md.get("model_drift_detected") else 0.0
+                vals["f1_drop"] = float(md.get("f1_drop", 0.0) or 0.0)
+                cur_f1 = (md.get("current_metrics") or {}).get("f1_score")
+                if cur_f1 is not None:
+                    vals["live_f1_score"] = float(cur_f1)
+            client.log_batch(rid, metrics=[Metric(k, v, now, 0) for k, v in vals.items()])
+            svg = render_drift_svg(summary)
+            if svg:
+                client.log_text(rid, svg, "drift/feature_distributions.svg")
+            for key in ("html_path", "json_path"):
+                path = summary.get(key)
+                if path and os.path.exists(path):
+                    client.log_artifact(rid, path, "drift/reports")
+            client.set_terminated(rid)
+        except Exception as exc:
+            print(f"[Monitoring] Notice: DagsHub drift run skipped ({exc})")
+
+    if not background:
+        _run()
+        return None
+    thread = threading.Thread(target=_run, name="drift-mlflow-log", daemon=False)
+    thread.start()
+    return thread
 
 
 DRIFT_ALERT_KEY = "pipeline_drift"

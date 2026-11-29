@@ -300,6 +300,11 @@ if _PROMETHEUS_AVAILABLE:
         "data_drift_share",
         "Fraction of 11 engineered features exhibiting statistical drift",
     )
+    DATA_DRIFT_WEIGHTED = _get_or_create_metric(
+        Gauge,
+        "data_drift_weighted_share",
+        "Share of the serving model's feature-importance weight carried by drifted features",
+    )
     DATASET_DRIFTED = _get_or_create_metric(
         Gauge,
         "dataset_drifted",
@@ -833,6 +838,9 @@ def _sync_drift_and_retrain_metrics(force: bool = True) -> None:
         retrain_status = _get_latest_retrain_status(drift_dir)
 
         DATA_DRIFT_SHARE.set(float(drift_summary.get("drift_share", 0.0)))
+        DATA_DRIFT_WEIGHTED.set(
+            float(drift_summary.get("weighted_drift_share", drift_summary.get("drift_share", 0.0)))
+        )
         DATASET_DRIFTED.set(1 if drift_summary.get("dataset_drifted") else 0)
         DRIFTED_FEATURES_COUNT.set(int(drift_summary.get("drifted_features_count", 0)))
 

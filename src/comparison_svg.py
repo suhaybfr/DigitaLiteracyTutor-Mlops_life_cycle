@@ -121,3 +121,107 @@ def render_comparison_svg(comparison: dict[str, Any], width: int = 760) -> Optio
         f'  <rect x="-10" y="0" width="{width + 20}" height="{height}" fill="#ffffff"/>\n'
         f"  {body}\n</svg>\n"
     )
+
+
+# ---------------------------------------------------------------------------
+# Drift check: per-feature training-vs-live distributions (logged to DagsHub)
+# ---------------------------------------------------------------------------
+
+REF_STROKE = "#09090b"
+LIVE_FILL = "#257de0"
+ALARM = "#b91c1c"
+
+
+def _drift_panel(name: str, d: dict[str, Any], x: float, y: float, w: float) -> list[str]:
+    drifted = bool(d.get("drifted"))
+    hist = d.get("histogram") or {}
+    ref, live = hist.get("reference") or [], hist.get("live") or []
+    out = [
+        f'<rect x="{x}" y="{y}" width="{w}" height="150" rx="8" fill="#ffffff" '
+        f'stroke="{INK if drifted else GRID}" stroke-width="{2 if drifted else 1}"/>',
+        f'<text x="{x + 10}" y="{y + 20}" font-size="12.5" font-weight="700" fill="{INK}">'
+        f"{escape(str(d.get('name') or name))}</text>",
+        f'<text x="{x + w - 10}" y="{y + 20}" font-size="11" font-weight="700" '
+        f'text-anchor="end" fill="{ALARM if drifted else GOOD_TEXT}">'
+        f"{'DRIFTED' if drifted else 'stable'}</text>",
+        f'<text x="{x + 10}" y="{y + 36}" font-size="10" fill="{MUTED}">'
+        f"{escape(name)} · model weight {float(d.get('weight', 0.0)):.1%}</text>",
+    ]
+    if ref:
+        n = len(ref)
+        peak = max(max(ref), max(live or [0]), 1e-9)
+        bw = (w - 20) / n
+        base = y + 112
+        for i, r in enumerate(ref):
+            lv = live[i] if i < len(live) else 0.0
+            hr, hl = 62 * r / peak, 62 * lv / peak
+            bx = x + 10 + i * bw
+            out.append(
+                f'<rect x="{bx + 1:.1f}" y="{base - hr:.1f}" width="{bw / 2 - 1.5:.1f}" '
+                f'height="{hr:.1f}" fill="#ffffff" stroke="{REF_STROKE}" stroke-width="1"/>'
+            )
+            out.append(
+                f'<rect x="{bx + bw / 2:.1f}" y="{base - hl:.1f}" width="{bw / 2 - 1.5:.1f}" '
+                f'height="{hl:.1f}" fill="{LIVE_FILL}"/>'
+            )
+        out.append(
+            f'<line x1="{x + 10}" x2="{x + w - 10}" y1="{base}" y2="{base}" stroke="#c2c2c2"/>'
+        )
+    test = {"ks": "KS", "chi2": "χ²"}.get(str(d.get("test", "ks")), "KS")
+    p = float(d.get("p_value", 1.0))
+    ptxt = "< 0.001" if p < 0.001 else f"{p:.3f}"
+    out.append(
+        f'<text x="{x + 10}" y="{y + 130}" font-size="10.5" fill="{INK}">'
+        f"{test} effect {float(d.get('ks_stat', 0.0)):.2f} · p {escape(ptxt)} · "
+        f"{escape(str(d.get('ref_display', '')))} → {escape(str(d.get('cur_display', '')))}</text>"
+    )
+    return out
+
+
+def render_drift_svg(summary: dict[str, Any], width: int = 960) -> Optional[str]:
+    """Small multiples of every feature (training outline vs live fill), worst first."""
+    details: dict[str, dict] = summary.get("feature_details") or {}
+    if not details:
+        return None
+    keys = sorted(
+        details,
+        key=lambda k: (not details[k].get("drifted"), -float(details[k].get("ks_stat", 0.0))),
+    )
+    weighted = float(summary.get("weighted_drift_share", summary.get("drift_share", 0.0)))
+    alarm = float(summary.get("alarm_threshold", 0.30))
+    cols, gap = 3, 14
+    pw = (width - gap * (cols - 1)) / cols
+    rows = (len(keys) + cols - 1) // cols
+    bar_w = width - 260
+    parts = [
+        f'<text x="0" y="22" font-size="16" font-weight="700" fill="{INK}">'
+        f"Drift check: {escape(str(summary.get('tag', '')))}</text>",
+        f'<text x="0" y="42" font-size="12" fill="{INK}">'
+        f"{int(summary.get('drifted_features_count', 0))} of "
+        f"{int(summary.get('total_features_checked', len(keys)))} features drifted · "
+        f"{int(summary.get('n_current', 0))} live rows vs "
+        f"{int(summary.get('n_reference', 0))} reference rows</text>",
+        f'<rect x="0" y="54" width="{bar_w}" height="10" rx="5" fill="#f4f4f5"/>',
+        f'<rect x="0" y="54" width="{bar_w * min(weighted, 1):.1f}" height="10" rx="5" '
+        f'fill="{ALARM if summary.get("dataset_drifted") else LIVE_FILL}"/>',
+        f'<line x1="{bar_w * alarm:.1f}" x2="{bar_w * alarm:.1f}" y1="50" y2="68" '
+        f'stroke="{INK}" stroke-width="2"/>',
+        f'<text x="{bar_w + 10}" y="64" font-size="12" font-weight="700" fill="{INK}">'
+        f"{weighted:.0%} of model weight drifted (alarm at {alarm:.0%})</text>",
+        f'<rect x="0" y="80" width="10" height="10" fill="#fff" stroke="{REF_STROKE}"/>'
+        f'<text x="16" y="89" font-size="11" fill="{INK}">Training reference</text>'
+        f'<rect x="140" y="80" width="10" height="10" fill="{LIVE_FILL}"/>'
+        f'<text x="156" y="89" font-size="11" fill="{INK}">Live window</text>',
+    ]
+    top = 104
+    for i, k in enumerate(keys):
+        r, c = divmod(i, cols)
+        parts += _drift_panel(k, details[k], c * (pw + gap), top + r * 162, pw)
+    height = top + rows * 162 + 8
+    body = "\n  ".join(parts)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width + 20}" height="{height}" '
+        f'viewBox="-10 0 {width + 20} {height}" font-family="Inter, Segoe UI, sans-serif">\n'
+        f'  <rect x="-10" y="0" width="{width + 20}" height="{height}" fill="#fafafa"/>\n'
+        f"  {body}\n</svg>\n"
+    )
