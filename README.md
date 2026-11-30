@@ -3,16 +3,29 @@
 [![MLOps CI/CD Pipeline](https://github.com/suhaybfr/ML-ops/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/suhaybfr/ML-ops/actions)
 [![MLflow](https://img.shields.io/badge/MLflow-Tracking%20%26%20Registry-blue)](https://dagshub.com/suhaybfr/ML-ops.mlflow)
 [![DVC](https://img.shields.io/badge/DVC-Versioned-9cf)](https://dagshub.com/suhaybfr/ML-ops.dvc)
-[![Render](https://img.shields.io/badge/Render-Live%20API-success)](https://student-performance-predictor-sha-1675efe.onrender.com)
+[![Azure Container Apps](https://img.shields.io/badge/Azure-Live%20Cloud%20API-0078D4)](https://student-performance-api.redsmoke-91a14c63.uaenorth.azurecontainerapps.io/tutor/)
+[![Grafana Cloud](https://img.shields.io/badge/Grafana%20Cloud-27%20Panels-F46800)](https://steadycandy2312.grafana.net/d/student-perf-mlops)
 
 ## Overview
 
-An AI-based digital learning assistant that predicts student problem-attempt correctness (`correct` in `{0, 1}`) on the **ASSISTments Skill Builder** dataset (`525,534` rows) so a downstream tutor knows when a student is struggling (`correct == 0`, `needs_intervention == true`) and requires timely instructional support.
+An end-to-end production **MLOps platform** and **AI-based digital learning assistant** that predicts student problem-attempt correctness (`correct` in `{0, 1}`) on the **ASSISTments Skill Builder** dataset (`525,534` rows) so a grounded Socratic tutor knows when a student is struggling (`correct == 0`, `needs_intervention == true`) and provides timely instructional support.
 
-The system implements an end-to-end **MLOps lifecycle**:
+- **Live Student Study Room (`/tutor/`):** https://student-performance-api.redsmoke-91a14c63.uaenorth.azurecontainerapps.io/tutor/
+- **Live MLOps Console (`/console/`):** https://student-performance-api.redsmoke-91a14c63.uaenorth.azurecontainerapps.io/console/
+- **Live OpenAPI / Swagger Docs (`/docs`):** https://student-performance-api.redsmoke-91a14c63.uaenorth.azurecontainerapps.io/docs
+- **Live Grafana Cloud Dashboard:** https://steadycandy2312.grafana.net/d/student-perf-mlops
+- **DAGsHub MLflow Tracking & Registry:** https://dagshub.com/suhaybfr/ML-ops.mlflow
+
+### Lifecycle Across Phases
+
 - **Phase 1 (Data, Features & Benchmarks):** DVC dataset/model versioning, unified 11-feature leakage-free contract (`src/features.py`), Logistic Regression / Random Forest / RBF-SVM training, multi-split & 5-fold cross-validation, and subgroup slice diagnostics (`src/evaluation.py`).
-- **Phase 2 (Quality Gates, Model Registry, Serving, Docker & CI/CD):** Automated model-risk & calibration quality gates (`src/validate_model.py`), DAGsHub MLflow Model Registry management (`src/register_model.py`), FastAPI + Pydantic 11-feature inference service (`app/main.py`) serving the **Champion Random Forest** (`models/baseline_model.pkl`), lean multi-stage Docker containerization, and GitHub Actions CI/CD.
-- **Phase 3 Scaffolding (Optional Profiles / Extensions):** Evidently/KS 11-feature drift checks (`src/monitoring.py`), drift-gated retraining (`src/retrain.py`), Prometheus + Grafana dashboards (`monitoring/`), and Gemini + LlamaIndex + embedded ChromaDB Socratic digital literacy tutor (`app/tutor.py`, `/tutor/ask`, `/tutor/index`).
+- **Phase 2 (Quality Gates, Model Registry, Serving, Docker & CI/CD):** 42-check Model-Risk & Calibration Quality Gate (`src/validate_model.py`), DAGsHub MLflow Model Registry (`src/register_model.py`), FastAPI + Pydantic 11-feature inference service (`app/main.py`) serving the **Champion Random Forest** (`models/baseline_model.pkl`), lean multi-stage Docker containerization, and GitHub Actions CI/CD.
+- **Phase 3 (Productionization, Drift, Cloud & Governance):**
+  - **Data & Model Drift (`src/monitoring.py`, `src/induce_drift.py`):** 11-feature covariate drift (Evidently / SciPy KS fallback) and concept/F1 degradation detection.
+  - **Model Versioning & Shadow Challenger (`src/retrain.py`, `src/artifact_store.py`, `docs/MODEL_VERSIONING.md`):** Out-of-band scheduled retraining (`src/worker_retrain.py`), Shadow Challenger parallel scoring, side-by-side held-out + live comparison (`/models/candidate`), and human-approved Blue-Green promotion & rollback.
+  - **Cloud Persistence & Socratic RAG Tutor (`sql/001_init_supabase.sql`, `app/pgvector_store.py`, `src/assessment.py`, `src/pdf_quiz_generator.py`):** Supabase PostgreSQL online Feature Store, `pgvector(384)` RAG retrieval, Gemini (`gemini-flash-lite-latest`), instant PDF practice quizzes, Shapley XAI (`/predict/explain`), and 9-check adversarial RAG eval gate (`src/evaluate_tutor.py`).
+  - **Full-Pipeline Observability & Alerting (`monitoring/`, `src/grafana_push.py`, `src/alerts.py`):** 27-panel Grafana Cloud dashboard (OTLP pusher), PromQL alert rules, and deduplicated Gmail SMTP incident paging.
+  - **Governance (`docs/MODEL_GOVERNANCE.md`, `src/security.py`):** Privacy/anonymization, anti-leakage guardrails, Class-0 fairness slices, admin key auth + rate limiting, and human-in-the-loop promotion control.
 
 ---
 
@@ -20,15 +33,17 @@ The system implements an end-to-end **MLOps lifecycle**:
 
 | Component | Tool |
 |---|---|
-| Language | Python (3.11 in Docker/CI; 3.11–3.14 supported locally) |
+| Language | Python (`3.11` in Docker/CI; `3.11–3.14` supported locally) |
 | Data & ML | Pandas, NumPy (`>=2.0`), scikit-learn (`RandomForestClassifier`, `SVC`, `LogisticRegression`) |
-| Dataset Versioning | DVC + DAGsHub HTTP Remote (`https://dagshub.com/suhaybfr/ML-ops.dvc`) |
-| Experiment Tracking & Model Registry | MLflow (`3.18.0`) on DAGsHub (`https://dagshub.com/suhaybfr/ML-ops.mlflow`) |
-| Inference API | FastAPI + Pydantic v2 + Uvicorn |
-| Testing & Quality Gates | PyTest, `src/validate_model.py`, Flake8 |
-| Containerisation | Multi-stage `Dockerfile` + Docker Compose (`profiles` for Phase 3 add-ons) |
-| CI/CD | GitHub Actions (`.github/workflows/ci.yml`) + GHCR / Docker Hub |
-| Phase 3 Extensions | Prometheus, Grafana, Evidently AI, Gemini (Google Gen AI SDK) + LlamaIndex + ChromaDB |
+| Dataset & Artifact Versioning | DVC + DAGsHub HTTP Remote, Azure Blob Storage (`src/artifact_store.py`) |
+| Experiment Tracking & Model Registry | MLflow (`@champion` / `@challenger` aliases) on DAGsHub |
+| Inference API & Console | FastAPI + Pydantic v2 + Uvicorn + MLOps Console (`/console/`) + Study Room (`/tutor/`) |
+| Online Feature Store & Vector DB | Supabase PostgreSQL + `pgvector(384)` + Supabase Storage (`course-pdfs`) |
+| LLM, RAG & XAI | Google Gemini (`google-genai` / `gemini-flash-lite-latest`), LlamaIndex, Monte-Carlo Shapley |
+| Drift Detection & Retraining | Evidently AI + SciPy KS-test fallback (`src/monitoring.py`, `src/induce_drift.py`, `src/retrain.py`) |
+| Observability & Alerting | Prometheus (`prometheus_client`), Grafana Cloud (OTLP JSON pusher, 27 panels), Gmail SMTP |
+| Testing & Quality Gates | PyTest, `src/validate_model.py` (42 checks), `src/evaluate_tutor.py` (9 checks), Flake8 |
+| Cloud Hosting & CI/CD | Azure Container Apps + Azure Container Apps Job (`infra/deploy_azure.sh`), GitHub Actions (6 jobs) + GHCR |
 
 ---
 
@@ -37,56 +52,77 @@ The system implements an end-to-end **MLOps lifecycle**:
 ```text
 ML-ops/
 ├── .dvc/                               # DVC configuration (credentials in gitignored config.local)
-├── .github/workflows/ci.yml            # Phase 2 CI/CD workflow (lint, gate, registry, docker, push)
+├── .github/workflows/ci.yml            # 6-job CI/CD workflow (lint, gates, registry, docker, GHCR, Azure CD)
 ├── app/
-│   ├── main.py                         # FastAPI 11-feature inference service + Prometheus /metrics
-│   └── tutor.py                        # Phase 3 Socratic RAG tutor router (Gemini + ChromaDB, ENABLE_TUTOR=1)
+│   ├── main.py                         # FastAPI 11-feature API, /predict/explain, shadow mode, /console/, /metrics
+│   ├── tutor.py                        # Socratic RAG tutor router (Gemini + pgvector)
+│   ├── pgvector_store.py               # Supabase pgvector(384) cosine-similarity store
+│   ├── tutor_library.py                # Course PDF library management (Supabase Storage)
+│   ├── tutor_ui.py                     # Static Study Room & MLOps Console mounts
+│   └── static/tutor/                   # Study Room & MLOps Console HTML/CSS/JS frontend
 ├── data/
 │   ├── raw/                            # Raw 525,534-row ASSISTments CSV (.dvc pointer)
 │   ├── interim/                        # Cleaned intermediate dataset (.dvc pointer)
 │   └── processed/                      # 17-column engineered_features.csv & train/test splits
 ├── docs/
-│   ├── MLOPS_FLOW.md                   # End-to-end MLOps architecture & workflow guide
-│   └── MODEL_VALIDATION.md             # Validation methodology, metrics & model comparison
-├── models/                             # DVC-tracked serialized models
-│   ├── baseline_model.pkl              # Champion Random Forest (served by default)
-│   ├── logreg_baseline.pkl             # Standardized Logistic Regression reference
-│   └── svm_model.pkl                   # Scaled RBF-kernel SVM comparison model
-├── monitoring/                         # Optional Phase 3 Prometheus & Grafana configs
-├── notebooks/
-│   ├── 01_baseline_model.ipynb
-│   └── 02_svm_model_validation.ipynb
-├── reports/
-│   ├── baseline_metrics.csv            # Git-tracked baseline summary table
-│   ├── baseline_metrics.json           # Full metrics, Brier calibration & subgroup slice checks
-│   ├── svm_metrics.json                # Standalone SVM metrics & slice checks
-│   ├── experiment_results.csv          # 80/20, 70/30, 60/40 hold-out comparison table
-│   ├── cv_results.csv                  # Stratified 5-fold cross-validation table
-│   ├── prepare_summary.json            # Partition & outlier-cap summary
-│   └── figures/                        # Confusion matrices, ROC/PR curves, feature importances
+│   ├── MLOPS_PROJECT_REPORT.md         # End-to-end production MLOps report & runbook
+│   ├── MODEL_VERSIONING.md             # 5-layer versioning guide, lifecycle & justification
+│   ├── MODEL_GOVERNANCE.md             # 5-pillar governance framework & justifications
+│   ├── MODEL_VALIDATION.md             # Validation methodology, metrics & model comparison
+│   ├── MLOPS_FLOW.md                   # Pipeline architecture & DVC workflow guide
+│   ├── CLOUD_DEPLOYMENT_GUIDE.md       # Azure Container Apps, Grafana Cloud & Gmail setup
+│   └── END_TO_END_TEST_GUIDE.md        # Complete live & offline QA verification checklist
+├── infra/
+│   └── deploy_azure.sh                 # Idempotent Azure Container Apps + Job provisioning script
+├── models/                             # DVC-tracked serialized models (baseline_model.pkl immutable)
+├── monitoring/
+│   ├── grafana/dashboards/             # 27-panel 5-row MLOps Grafana dashboard JSON
+│   ├── grafana-cloud/                  # Grafana Alloy scrape configuration
+│   └── prometheus/                     # prometheus.yml & alert_rules.yml (serving + drift + SLA alerts)
+├── notebooks/                          # Exploratory & baseline modelling notebooks
+├── reports/                            # Git-tracked metrics, slice diagnostics, CV tables & figures
+├── scripts/                            # Cloud comparison, Grafana dashboard publisher & simulation scripts
+├── sql/
+│   └── 001_init_supabase.sql           # Idempotent Supabase Postgres + pgvector schema (7 tables)
 ├── src/
-│   ├── features.py                     # Canonical 11-feature schema & leakage guardrails
+│   ├── features.py                     # Canonical 11-feature schema & anti-leakage guardrails
 │   ├── prepare.py                      # Stratified 80k/20k split & attempt_count capping
-│   ├── train.py                        # Logistic Regression & Random Forest training + MLflow
-│   ├── train_svm.py                    # Scaled RBF-SVM training + MLflow
-│   ├── experiments.py                  # Multi-split & 5-fold CV comparison suite
-│   ├── evaluation.py                   # Shared 8 metrics, Brier calibration & slice diagnostics
-│   ├── validate_model.py               # Phase 2 Model-Risk, Calibration & Latency Quality Gate
-│   ├── register_model.py               # Phase 2 MLflow Model Registry registration & verification
-│   ├── monitoring.py                   # Phase 3 11-feature drift detection (Evidently / KS)
-│   ├── retrain.py                      # Phase 3 drift-gated retraining & champion promotion
+│   ├── train.py / train_svm.py         # Baseline RF, LogReg & RBF-SVM training + MLflow logging
+│   ├── experiments.py / evaluation.py  # Multi-split CV comparison, Brier calibration & slice checks
+│   ├── validate_model.py               # 42-check Model-Risk, Calibration & Latency Quality Gate
+│   ├── register_model.py               # MLflow Model Registry registration & @champion promotion
+│   ├── monitoring.py                   # 11-feature covariate & concept drift detection (Evidently / KS)
+│   ├── induce_drift.py                 # Controlled data & concept drift induction utility
+│   ├── retrain.py / worker_retrain.py  # Drift-gated retraining, Shadow Challenger & Azure Job worker
+│   ├── assessment.py                   # Real-time 11-feature computation & 3-tier intervention policy
+│   ├── pdf_quiz_generator.py           # Instant 4-MCQ Socratic quiz generator from uploaded PDFs
+│   ├── evaluate_tutor.py               # 9-check Socratic Adversarial & Citation Eval Gate
+│   ├── storage.py / artifact_store.py  # Supabase Postgres + Azure Blob Storage abstractions
+│   ├── security.py                     # ADMIN_API_KEY auth & sliding-window IP rate limiter
+│   ├── alerts.py / grafana_push.py     # Deduplicated Gmail SMTP paging & OTLP Grafana Cloud pusher
+│   ├── telemetry.py / latency_tracker.py
 │   └── utils.py                        # DAGsHub MLflow setup, offline fallback & MLmodel upload
-├── tests/
-│   ├── conftest.py                     # Shared FastAPI TestClient & 11-feature fixtures
-│   ├── test_phase1_pipeline.py         # Phase 1 schema, partition & artifact tests
-│   └── test_pipeline.py                # Phase 2 prep, invariance, gate, registry & API tests
+├── tests/                              # Offline-safe PyTest suites (pipeline, drift, RAG, security, storage)
 ├── Dockerfile                          # Multi-stage slim FastAPI runtime image
-├── docker-compose.yml                  # Phase 2 API default + optional Phase 3 profiles
-├── dvc.yaml                            # Reproducible DVC pipeline stages
-├── params.yaml                         # Pipeline & model hyperparameters
+├── docker-compose.yml                  # Local API + optional Phase 3 monitoring profiles
+├── dvc.yaml / dvc.lock / params.yaml   # Reproducible DVC pipeline stages & hyperparameters
 ├── requirements.txt                    # Full dev, training & test dependencies (Python 3.11–3.14)
 └── requirements-serving.txt            # Lean runtime dependencies for Docker serving
 ```
+
+---
+
+## Documentation Index
+
+| Document | Purpose |
+|---|---|
+| [docs/MLOPS_PROJECT_REPORT.md](docs/MLOPS_PROJECT_REPORT.md) | Full production cloud report, architecture diagram & operational runbook |
+| [docs/MODEL_VERSIONING.md](docs/MODEL_VERSIONING.md) | 5-layer model versioning architecture, promotion/rollback & justification |
+| [docs/MODEL_GOVERNANCE.md](docs/MODEL_GOVERNANCE.md) | 5-pillar governance framework (privacy, anti-leakage, fairness, CI, RAG safety) |
+| [docs/MODEL_VALIDATION.md](docs/MODEL_VALIDATION.md) | Model selection, 8 metrics, Brier calibration & subgroup slice diagnostics |
+| [docs/MLOPS_FLOW.md](docs/MLOPS_FLOW.md) | End-to-end Git, DVC & MLflow workflow guide |
+| [docs/CLOUD_DEPLOYMENT_GUIDE.md](docs/CLOUD_DEPLOYMENT_GUIDE.md) | Azure Container Apps, Grafana Cloud & Gmail SMTP deployment guide |
+| [docs/END_TO_END_TEST_GUIDE.md](docs/END_TO_END_TEST_GUIDE.md) | Step-by-step QA test script across Study Room, Console & Alerts |
 
 ---
 
@@ -100,46 +136,48 @@ ML-ops/
 git clone https://github.com/suhaybfr/ML-ops.git
 cd ML-ops
 
-# Create and activate a virtual environment (Linux/macOS: source .venv/bin/activate | Windows PowerShell: .venv\Scripts\Activate.ps1)
 python -m venv .venv
+# Linux/macOS: source .venv/bin/activate | Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 dvc pull
 ```
 
-### 2. Run Model Quality Gate, Registry Check & Tests
+### 2. Run Quality Gates, Drift Induction & Tests
 
 ```bash
+# 42-check Model-Risk & Latency Gate
 python -m src.validate_model --require-artifact
+
+# 9-check Socratic Adversarial & RAG Eval Gate (offline CI mode)
+python -m src.evaluate_tutor
+
+# Verify MLflow Model Registry @champion
 python -m src.register_model --verify-only
-pytest -v
+
+# Induce 11-feature covariate + concept drift and run monitoring
+python src/induce_drift.py --input data/processed/test.csv --model models/baseline_model.pkl --run-monitoring --no-mlflow
+
+# Run full offline test suite
+pytest tests/ -v
 ```
 
 ### 3. Run the FastAPI Service (Local or Docker)
 
 #### Option A — Pull & Run the Pre-Built Container Image (No Repo Clone Required)
 
-The CI/CD pipeline automatically publishes a verified image with `models/baseline_model.pkl` baked in to GitHub Container Registry (`ghcr.io`). You only need to run `docker pull` once; after that, `docker run` starts the API immediately from your local Docker cache.
-
 **Linux (Ubuntu / Debian):**
 ```bash
-# Pull the image once from GitHub Container Registry
 sudo docker pull ghcr.io/suhaybfr/student-performance-predictor:latest
-
-# Start the container on port 8000
 sudo docker run --rm -p 8000:8000 --name student-api ghcr.io/suhaybfr/student-performance-predictor:latest
 ```
-*(Tip: omit `sudo` if your Linux user is already added to the `docker` group via `sudo usermod -aG docker $USER`.)*
 
 **Windows (PowerShell or Command Prompt with Docker Desktop running):**
 ```powershell
-# Pull the image once from GitHub Container Registry
 docker pull ghcr.io/suhaybfr/student-performance-predictor:latest
-
-# Start the container on port 8000
 docker run --rm -p 8000:8000 --name student-api ghcr.io/suhaybfr/student-performance-predictor:latest
 ```
 
-Once running, open **http://localhost:8000/docs** in your browser to test endpoints interactively via Swagger UI, or check readiness from a terminal (`curl http://localhost:8000/health` on Linux, or `curl.exe http://localhost:8000/health` in Windows PowerShell). You only need to pull once per image tag; replace `:latest` with a specific commit tag (such as `:sha-79c3a8d`) to pin an exact CI build, and run `docker images` (`sudo docker images` on Linux) to view cached images. Press `Ctrl+C` to stop the container.
+Open **http://localhost:8000/docs** (Swagger UI), **http://localhost:8000/tutor/** (Study Room), or **http://localhost:8000/console/** (MLOps Console).
 
 #### Option B — Run from Source or Docker Compose
 
@@ -147,26 +185,30 @@ Once running, open **http://localhost:8000/docs** in your browser to test endpoi
 # Local Uvicorn server
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
-# Containerized Phase 2 API service built from local source (default)
+# Containerized API service built from local source
 docker compose up --build
 
-# Optional Phase 3 monitoring profiles (Prometheus + Grafana)
+# Optional local Prometheus + Grafana monitoring profile
 docker compose --profile monitoring up --build -d
 docker compose --profile full up --build -d
 ```
 
 ---
 
-## FastAPI Inference Service (`app/main.py`)
+## Key API Endpoints (`app/main.py`)
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/` | Service overview and endpoint directory |
 | `GET` | `/health` | Liveness and model-readiness probe |
-| `GET` | `/model/info` | Deployed model metadata, hyperparameters & 11-feature contract |
-| `GET` | `/metrics` | Prometheus metrics exposition |
+| `GET` | `/model/info` | Deployed model metadata, version & 11-feature contract |
+| `GET` | `/metrics` | Prometheus metrics exposition (`ADMIN_API_KEY` protected when set) |
 | `POST` | `/predict` | Single student-attempt prediction (`11` engineered features) |
 | `POST` | `/predict/batch` | Vectorized batch predictions (up to `1,000` attempts) |
+| `POST` | `/predict/explain` | Monte-Carlo Shapley feature attributions for a prediction |
+| `GET` | `/models/comparison`, `/models/candidate` | RF vs. SVM vs. LogReg benchmarks & live Shadow Challenger comparison |
+| `POST` | `/model/retrain`, `/model/shadow/*`, `/model/reload` | Trigger retraining, promote/reject candidate, or hot-reload/rollback |
+| `POST` | `/telemetry/simulate`, `/telemetry/reset` | Simulate normal/drifted student batches or reset demo state |
+| `GET/POST` | `/tutor/*`, `/assessment/*` | Interactive Digital Literacy Study Room, PDF library & Socratic RAG tutor |
 
 ### Canonical 11-Feature Request & Response (`POST /predict`)
 
@@ -224,8 +266,8 @@ All models are trained and evaluated on the unified 11 engineered features (`log
 | **Logistic Regression** | 0.9085 | 0.9353 | 0.9338 | 0.7869 | 0.9378 ± 0.0021 | 0.9375 ± 0.0031 |
 
 ### MLflow Model Registry (`src/register_model.py`)
-- **Registered Model:** `student_performance_predictor` (alias `@champion`)
-- **Source Run:** `random_forest_baseline_v2` (`160e5351896f46e6b359316808177e86`, `runs:/160e5351896f46e6b359316808177e86/model`)
+- **Registered Model:** `student_performance_predictor` (aliases `@champion` / `@challenger`)
+- **Baseline Source Run:** `random_forest_baseline_v2` (`160e5351896f46e6b359316808177e86`, `runs:/160e5351896f46e6b359316808177e86/model`)
 - Register or verify via CLI:
   ```bash
   python -m src.register_model
@@ -236,11 +278,14 @@ All models are trained and evaluated on the unified 11 engineered features (`log
 
 ## CI/CD Pipeline (`.github/workflows/ci.yml`)
 
+Six automated jobs run on push/PR:
+
 ```text
-lint-and-test (flake8 + offline quality gate + PyTest)
-    └── model-gate-and-registry (DVC pull + live artifact latency/risk gate + full PyTest + MLflow Registry check)
-            ├── docker-build (slim multi-stage build + real 11-feature /predict smoke assertions)
-            │       └── docker-push (GHCR + optional Docker Hub on main)
+lint-and-test (flake8 + offline model gate + offline RAG eval gate + unit PyTest)
+    └── model-gate-and-registry (DVC pull + 42-check gate + full PyTest + MLflow Registry check)
+            ├── docker-build (slim image + 11-feature /predict & offline tutor smoke tests)
+            │       └── docker-push (GHCR :latest + :sha-<short>)
+            │               └── deploy-azure (Azure Container Apps API + retrain worker CD + /health)
             └── metrics-comment (PR champion summary)
 ```
 
@@ -248,31 +293,30 @@ lint-and-test (flake8 + offline quality gate + PyTest)
 
 | Secret | Purpose |
 |---|---|
-| `DAGSHUB_USERNAME` | DVC remote & MLflow authentication |
-| `DAGSHUB_PASSWORD` | DAGsHub access token |
-| `MLFLOW_TRACKING_USERNAME` | Optional override (falls back to `DAGSHUB_USERNAME`) |
-| `MLFLOW_TRACKING_PASSWORD` | Optional override (falls back to `DAGSHUB_PASSWORD`) |
+| `DAGSHUB_USERNAME` / `DAGSHUB_PASSWORD` | DVC remote & MLflow authentication |
+| `AZURE_CREDENTIALS` | Azure Service Principal JSON for automated Azure Container Apps CD |
 | `DOCKER_USERNAME` / `DOCKER_PASSWORD` | Optional Docker Hub push (GHCR uses built-in `GITHUB_TOKEN`) |
 
 ---
 
-## Environment Variables
+## Key Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
-| `MODEL_PATH` | `models/baseline_model.pkl` | Path to local DVC-tracked model artifact |
-| `MLFLOW_MODEL_URI` | _(unset)_ | Optional MLflow Registry URI (e.g. `models:/student_performance_predictor@champion`) with local fallback |
-| `MLFLOW_MODEL_NAME` | `student_performance_predictor` | Registered model name on DAGsHub MLflow |
-| `GOOGLE_API_KEY` | — | Optional Gemini API key for Phase 3 `/tutor/*` endpoints |
-| `ENABLE_TUTOR` | `0` (`1` in Compose) | Mount the Phase 3 `/tutor/*` router |
-| `GEMINI_MODEL` | `gemini-flash-lite-latest` | Gemini model used by the tutor (Google Gen AI SDK) |
-| `CHROMA_PERSIST_DIR` | `./chroma_db` | Embedded ChromaDB vector store directory |
+| `MODEL_PATH` | `models/baseline_model.pkl` | Path to local DVC-tracked baseline model artifact |
+| `MLFLOW_MODEL_URI` | _(unset)_ | Optional MLflow Registry URI (`models:/student_performance_predictor@champion`) |
+| `DATABASE_URL` | _(unset)_ | Supabase PostgreSQL + `pgvector` connection string (falls back to local CSVs when unset) |
+| `AZURE_STORAGE_CONNECTION_STRING` | _(unset)_ | Azure Blob Storage connection for durable promoted `.pkl` artifacts |
+| `ADMIN_API_KEY` | _(unset)_ | Protects privileged ops/retrain/metrics routes when set |
+| `GOOGLE_API_KEY` | _(unset)_ | Gemini API key for `/tutor/*` & PDF quiz endpoints (`GEMINI_MODEL=gemini-flash-lite-latest`) |
+| `GRAFANA_OTLP_ENDPOINT` / `GRAFANA_OTLP_TOKEN` | _(unset)_ | Grafana Cloud OTLP metrics push credentials (`src/grafana_push.py`) |
+| `SMTP_HOST` / `SMTP_USER` / `SMTP_PASSWORD` / `ALERT_EMAIL_TO` | _(unset)_ | Gmail SMTP incident & resolution alert paging (`src/alerts.py`) |
 
 ---
 
 ## Contributors
 
-* **Suhayb** ([@suhaybfr](https://github.com/suhaybfr)) — Project Lead, Modelling, Quality Gates, Registry & Serving
-* **Monica** ([@monicaguru10](https://github.com/monicaguru10)) — CI/CD Pipeline & Monitoring Scaffolding
-* **Neetu** ([@aekaboteneetu](https://github.com/aekaboteneetu))
-* **Akhilesh** ([@akhileshchandaluri](https://github.com/akhileshchandaluri))
+* **Suhayb** ([@suhaybfr](https://github.com/suhaybfr)) — Project Lead, Cloud Architecture (Azure/Supabase/Grafana), MLOps Console, Shadow Challenger & Serving
+* **Monica** ([@monicaguru10](https://github.com/monicaguru10)) — CI/CD Pipeline, MLflow Artifact Logging & Phase 3 Data/Model Drift Monitoring & Alerting
+* **Neetu** ([@aekaboteneetu](https://github.com/aekaboteneetu)) — DVC Dataset Tracking, Feature Engineering Mapping, Governance Framework & Documentation
+* **Akhilesh** ([@akhileshchandaluri](https://github.com/akhileshchandaluri)) — Baseline Modeling, Course PDF Library & Study Room Q&A, Model Versioning Guide
