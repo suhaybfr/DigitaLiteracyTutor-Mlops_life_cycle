@@ -96,6 +96,7 @@ Governance in this project is not just policy — it is **enforced in code, auto
 
 | Artefact | What it answers |
 |---|---|
+| [`docs/GOVERNANCE_ARCHITECTURE.md`](GOVERNANCE_ARCHITECTURE.md) | the 8-step governance architecture: each step's enforced controls and evidence; `governance_policy.yaml` is checked in CI |
 | [`docs/MODEL_CARD.md`](MODEL_CARD.md) | intended and out-of-scope use, data, metrics per slice, limitations, ethics |
 | [`docs/RISK_REGISTER.md`](RISK_REGISTER.md) | 16 risks with likelihood, impact, enforced control and evidence |
 | Decision log (`GET /model/decisions`, console → Retrain & approve) | who changed the production model, when, why, on what evidence |

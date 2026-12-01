@@ -135,3 +135,24 @@ def test_build_decision_fills_defaults_and_rejects_unknown_actions():
 ])
 def test_scrub_pii(text, expected):
     assert scrub_pii(text) == expected
+
+
+def test_policy_as_code_passes_and_catches_a_weakened_control(tmp_path):
+    import shutil
+
+    from src.governance import check_policy
+
+    rows = check_policy(str(REPO_ROOT))
+    failed = [r["check"] for r in rows if not r["ok"]]
+    assert not failed, failed
+    assert {r["step"][0] for r in rows} == set("12345678")   # all 8 steps are checked
+
+    # A stricter policy than the gate (struggling recall 0.85 > gate 0.80) must fail
+    stricter = tmp_path / "policy.yaml"
+    text = (REPO_ROOT / "governance_policy.yaml").read_text().replace(
+        "class0_recall: 0.80", "class0_recall: 0.85")
+    stricter.write_text(text)
+    shutil.copy(stricter, tmp_path / "governance_policy.yaml")
+    rows = check_policy(str(REPO_ROOT), policy_path=str(stricter))
+    bad = [r for r in rows if not r["ok"]]
+    assert [r["check"] for r in bad] == ["gate class0_recall >= 0.85"]

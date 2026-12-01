@@ -67,6 +67,9 @@ jobs:
       - name: Run offline Model-Risk & Slice Quality Gate
         run: python -m src.validate_model
 
+      - name: Governance policy check (8-step architecture, policy as code)
+        run: python -m src.governance --check
+
       - name: Run offline Socratic Tutor Adversarial & Citation Eval Gate
         env:
           GOOGLE_API_KEY: ""

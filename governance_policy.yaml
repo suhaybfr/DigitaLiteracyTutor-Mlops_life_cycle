@@ -1,0 +1,56 @@
+# Governance policy (step 1 of the 8-step governance architecture: risk tiering & policy).
+# This file is the policy; `python -m src.governance --check` verifies the project still meets
+# it and runs in CI (job 1), so a change that weakens a control fails the build.
+version: 1
+model: student_performance_predictor
+
+risk_tier:
+  tier: medium
+  rationale: >-
+    Assistive learning support only: the prediction decides whether an optional tutor
+    prompt appears. It is never used for grading, ranking, admission or discipline, so a
+    wrong prediction costs learning time, not opportunities. AI that steers the learning
+    process is listed as high-risk under the EU AI Act (Annex III, education), so we apply
+    high-risk-style controls where practical: human approval, decision logging, model
+    documentation and continuous monitoring.
+  out_of_scope_uses:
+    - grading or assessment of students
+    - ranking, admission or discipline decisions
+    - inferring personal or protected characteristics
+
+required_artifacts:            # step 5: standardised documentation (must exist)
+  - docs/MODEL_CARD.md
+  - docs/RISK_REGISTER.md
+  - docs/GOVERNANCE_ARCHITECTURE.md
+  - docs/GOVERNANCE_SOURCES.md
+  - docs/MODEL_GOVERNANCE.md
+  - reports/data_dictionary.md
+  - dvc.yaml
+  - params.yaml
+
+quality_gate_minimums:         # step 4: the 42-check gate must be at least this strict
+  floors:                      # validate_model threshold must be >= these
+    f1_score: 0.94
+    roc_auc: 0.96
+    class0_recall: 0.80
+    slice_min_f1: 0.88
+    slice_min_roc_auc: 0.90
+  ceilings:                    # validate_model threshold must be <= these
+    max_brier_score: 0.08
+    max_slice_roc_auc_gap: 0.10
+    max_single_latency_ms: 100.0
+
+approval:                      # step 6: no anonymous production change
+  require_operator: true
+  require_reason: true
+
+deployment:                    # step 7
+  admin_key_on_mutating_routes: true
+
+monitoring:                    # step 8
+  drift_alarm_weighted_share: 0.30
+  retrain_schedule: "0 */6 * * *"
+
+privacy:                       # step 2
+  pii_scrub_before_llm: true
+  right_to_erasure_route: "/students/{student_id}"
