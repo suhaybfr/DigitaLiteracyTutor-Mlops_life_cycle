@@ -235,6 +235,22 @@ flowchart LR
 
 ---
 
+### Milestone 10 — Enforced Governance: Decision Audit Trail, Model Card, Risk Register, Privacy
+
+- **No anonymous production changes:** `POST /model/shadow/promote` is refused (HTTP 422) without the operator's name and a reason. Approve, reject and rollback each create a decision record: who, when, why, plus the champion-vs-candidate evidence (F1 and struggling recall on new students and on the original test set, and the system's recommendation).
+- **Where decisions are stored:**
+  - the `model_decisions` table in Supabase (a local file offline), readable via `GET /model/decisions` and the console *Decision log*;
+  - MLflow tags: `approved_by`, `approved_at` and `approval_reason` on the model version; `decision` and `decided_by` on rejected candidate runs.
+  - The log survives *Reset Window* and is cleared only by *Full Demo Reset*.
+- **Privacy:**
+  - emails, phone numbers and long digit runs are masked before any text is sent to Gemini (`src/governance.py`), and the student app discloses that questions go to Gemini;
+  - `DELETE /students/{id}` erases a profile and unlinks its attempts, which are kept anonymously so the row-position window stays valid.
+- **Artefacts:**
+  - `docs/MODEL_CARD.md`: intended and out-of-scope use, data, metrics, slice table, limitations, ethics;
+  - `docs/RISK_REGISTER.md`: 16 risks, each with an enforced control and evidence;
+  - `docs/MODEL_GOVERNANCE.md`: drift, challenger and dashboard facts corrected.
+- **Verification:** `tests/test_governance.py` and new tutor tests. Suite: 161 passed; tutor eval 9/9.
+
 ## 5. Verification & Quality Summary
 
 | Verification Suite | Scope | Result |

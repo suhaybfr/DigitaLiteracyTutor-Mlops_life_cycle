@@ -31,6 +31,8 @@ Governance in this project is not just policy — it is **enforced in code, auto
   * **Artifact & secret isolation:** Raw datasets and `.pkl` artifacts are excluded from public Git via `.gitignore` and stored in private DVC/DAGsHub, Supabase, and Azure Blob remotes; credentials stay strictly in `.env`, `.dvc/config.local`, and GitHub Actions Secrets.
   * **Privileged endpoint protection (`src/security.py`):** `require_admin_api_key` verifies `X-API-Key` or `Authorization: Bearer` in constant time (`hmac.compare_digest`) on all mutating/operational routes (`/metrics`, `/model/reload`, `/model/retrain`, `/model/shadow/*`, `/telemetry/*`, `/alerts/test`).
   * **Abuse & cost protection (`src/security.py`):** Thread-safe `SlidingWindowRateLimiter` caps `/tutor/ask` (`30 req/60s` per IP) and `/tutor/documents` (`10 req/60s` per IP) with HTTP `429` + `Retry-After`.
+  * **LLM data minimisation (`src/governance.py`):** emails, phone numbers and long digit runs are masked before any text is sent to Google Gemini, and the student app tells students their questions go to Gemini.
+  * **Right to erasure (`DELETE /students/{id}`):** deletes a student's profile and unlinks their attempts, which are kept only anonymously for monitoring.
 * **Justification:**
   Student learning logs are sensitive educational records (aligned with **FERPA / GDPR** data-minimization principles). Separating identifiers from model inputs protects learner privacy, while constant-time API key auth and rate limiting prevent unauthorized model promotion, metric scraping, and unbounded LLM/PDF-ingestion costs on a public Azure endpoint.
 
@@ -65,11 +67,12 @@ Governance in this project is not just policy — it is **enforced in code, auto
   * **CI/CD Quality Gates (`.github/workflows/ci.yml`):** A 6-job pipeline enforces `flake8` linting, offline unit/gate/RAG tests, `dvc pull` + 42-check gate + full PyTest suite, Docker container smoke tests, immutable `:sha-<short>` GHCR image builds, and automated Azure Container Apps rollout with live `/health` verification.
   * **Immutable Lineage (`dvc.lock`, MLflow, Azure Blob):** Every model is traceable to its Git commit, `dvc.lock` MD5 hashes, `params.yaml`, MLflow `ModelSignature` + `input_example`, and Azure Blob URI (`src/artifact_store.py`). `models/baseline_model.pkl` is strictly immutable (`delete_non_baseline_models()` never deletes it).
   * **Drift-Gated Retraining & Shadow Challenger (`src/monitoring.py`, `src/retrain.py`):**
-    * Covariate drift (11 features via Evidently / SciPy KS) and concept/model drift (F1 or Class-0 recall drop `>= 0.05`) trigger out-of-band retraining.
-    * `retrain_cycle(require_approval=True)` trains on real DVC reference data + 70% of labelled live rows, enforces the 42-check gate, and stages passing models only as **`@challenger`** (Shadow Mode) — never auto-overwriting `@champion`.
+    * Data drift: per-feature KS (continuous) / chi-square (0/1) tests counted only when significant (p < 0.05) **and** practically large (effect ≥ 0.10), weighted by the model's feature importance; the alarm fires at ≥ 30% of importance. Performance drift: per-class recall vs reference with a one-sided binomial test (≥ 5 labelled rows per class). Evidently is used for reports and as a benchmark baseline, not for the decision.
+    * `retrain_cycle(require_approval=True)` trains on real DVC reference data + 70% of labelled live rows, enforces the 42-check gate, and stages a passing candidate in **Shadow Mode** (scores live traffic, never shown to students). Nothing is registered and `@champion` is untouched until an operator approves.
   * **Human-Approved Promotion & Instant Rollback (`/console/#retrain`):**
     * `GET /models/candidate` compares `@champion` vs. `@challenger` side-by-side on both the 20,000-row held-out test set and the 30% live holdout (weighting Class-0 recall 2x and flagging drops `>= 0.05` for review).
-    * Production traffic switches **only** when a human operator clicks **Promote** (`POST /model/shadow/promote`), and one-click **Rollback** restores `models/baseline_model.pkl`.
+    * Production traffic switches **only** when a human operator clicks **Promote** (`POST /model/shadow/promote`). Promotion is refused without the operator's name and a reason. The approved version becomes `@champion` and is tagged in MLflow with `approved_by`, `approved_at` and `approval_reason`. One-click **Rollback** restores `models/baseline_model.pkl` and moves `@champion` back.
+    * **Decision audit trail:** every approve / reject / rollback is stored (`model_decisions` table, `GET /model/decisions`, console *Decision log*) with operator, reason, timestamp and the champion-vs-candidate evidence it was based on.
 * **Justification:**
   Automatic blind promotion of retrained models risks poisoning production with noisy live labels or synthetic fallback data. Combining automated quality gates with Shadow Mode and explicit human sign-off balances rapid drift recovery with strict production accountability.
 
@@ -83,13 +86,22 @@ Governance in this project is not just policy — it is **enforced in code, auto
     * Enforces `TUTOR_MIN_SIMILARITY = 0.20` in `PgVectorTutorStore` (`app/pgvector_store.py`) to filter out low-relevance chunks, verifies inline `[1]`/`[2]` citation faithfulness, and fails closed (`HTTP 500`) if `GOOGLE_API_KEY` is missing.
   * **Untrusted Document Prompt Hardening (`src/pdf_quiz_generator.py`):** Treats uploaded course PDF text explicitly as untrusted data to block embedded prompt injection, samples pages evenly across the document, rejects hints that leak the answer option, and deterministically shuffles MCQ choices.
   * **Assistive-Only Pedagogical Framing:** Predictions and tutor prompts are designed purely as **supportive learning aids** (`needs_intervention`), never for automated high-stakes grading, discipline, or student profiling.
-  * **Continuous Observability & Incident Paging (`monitoring/`, `src/alerts.py`):** 27-panel Grafana Cloud dashboard, 9 Prometheus/Grafana alert rules (including `HighDataDriftDetected`, `ModelPerformanceDegraded`, `QualityGateFailed`, `AlertDeliveryFailing`), and deduplicated Gmail SMTP incident + resolution notifications.
+  * **Continuous Observability & Incident Paging (`monitoring/`, `src/alerts.py`):** 31-panel Grafana Cloud dashboard plus an API-latency dashboard, 10 Prometheus/Grafana alert rules (including `HighDataDriftDetected`, `ModelPerformanceDegraded`, `QualityGateFailed`, `AlertDeliveryFailing`), and deduplicated Gmail SMTP incident + resolution notifications.
 * **Justification:**
   Generative AI in education poses distinct risks: hallucinated facts, academic dishonesty (giving away answers), prompt injection via user-uploaded PDFs, and unsafe collection of student secrets. Enforcing retrieval similarity floors, adversarial eval gates, and human-assistive framing ensures the tutor stays accurate, safe, and educationally sound.
 
 ---
 
-## 3. Verification Commands (Audit Evidence)
+## 3. Governance Artefacts
+
+| Artefact | What it answers |
+|---|---|
+| [`docs/MODEL_CARD.md`](MODEL_CARD.md) | intended and out-of-scope use, data, metrics per slice, limitations, ethics |
+| [`docs/RISK_REGISTER.md`](RISK_REGISTER.md) | 16 risks with likelihood, impact, enforced control and evidence |
+| Decision log (`GET /model/decisions`, console → Retrain & approve) | who changed the production model, when, why, on what evidence |
+| MLflow model-version tags (`approved_by`, `approved_at`, `approval_reason`) | the same approval attached to the model in the registry |
+
+## 4. Verification Commands (Audit Evidence)
 
 ```bash
 # 1. Run the 42-check Model-Risk, Calibration & Slice Fairness Gate
@@ -101,6 +113,7 @@ python -m src.evaluate_tutor
 # 3. Verify MLflow Model Registry & Champion Alias
 python -m src.register_model --verify-only
 
-# 4. Run full offline test suite (schema, leakage, security, shadow, drift, RAG)
+# 4. Run full offline test suite (schema, leakage, security, shadow, drift, RAG, governance)
 pytest tests/ -q
+pytest tests/test_governance.py -q   # audit trail, no anonymous promotion, erasure, PII scrubbing
 ```
