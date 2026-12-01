@@ -1108,6 +1108,16 @@ class ModelReloadRequest(BaseModel):
     model_path: Optional[str] = None
     mlflow_model_uri: Optional[str] = None
     version_label: Optional[str] = None
+    # Governance: who rolled back and why (recorded in the decision audit trail)
+    operator: Optional[str] = Field(default=None, max_length=80)
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class OperatorDecision(BaseModel):
+    """Who made a model decision and why. Promotion requires both (no anonymous deploys)."""
+
+    operator: str = Field(default="", max_length=80)
+    reason: str = Field(default="", max_length=500)
 
 
 class TelemetryFeedbackRequest(BaseModel):
@@ -1676,14 +1686,23 @@ def model_info():
 def reload_model(body: Optional[ModelReloadRequest] = None):
     """Zero-downtime model reload / promotion swap without container restart."""
     req = body or ModelReloadRequest()
+    served_before = _model_version
     result = reload_active_model(
         model_path=req.model_path,
         mlflow_model_uri=req.mlflow_model_uri,
         version_label=req.version_label,
     )
     if req.model_path and Path(req.model_path).name == Path(DEFAULT_MODEL_PATH).name:
-        _record_rollback_to_baseline()
+        from src.governance import build_decision, record_decision
+
+        decision = build_decision(
+            "rollback", operator=req.operator, reason=req.reason,
+            model_version="random_forest_baseline_v2", previous_version=served_before,
+        )
+        record_decision(decision)
+        _record_rollback_to_baseline(decision)
         _sync_registry_champion_to_baseline()
+        result = {**result, "decision_id": decision["id"]}
     return result
 
 
@@ -1714,7 +1733,7 @@ def _sync_registry_champion_to_baseline() -> None:
     threading.Thread(target=_run, name="registry-rollback", daemon=False).start()
 
 
-def _record_rollback_to_baseline() -> None:
+def _record_rollback_to_baseline(decision: Optional[dict[str, Any]] = None) -> None:
     """Persist 'baseline is active' so a restarted container does not restore a retrain."""
     from src.retrain import _write_status
 
@@ -1734,6 +1753,7 @@ def _record_rollback_to_baseline() -> None:
                 "active_artifact_path": "models/baseline_model.pkl",
                 "active_artifact_uri": None,
                 "pending_approval": None,
+                "decision": decision,
             },
         )
     except Exception as exc:
@@ -1821,9 +1841,24 @@ def shadow_deploy(body: Optional[ShadowDeployRequest] = None):
 
 
 @app.post("/model/shadow/promote", tags=["Model"], dependencies=[Depends(require_admin_api_key)])
-def shadow_promote():
-    """Blue-Green promote the active Shadow Challenger to 100% Champion traffic."""
+def shadow_promote(body: Optional[OperatorDecision] = None):
+    """Blue-Green promote the active Shadow Challenger to 100% Champion traffic.
+
+    Governance: requires the operator's name and a reason; both are written to the decision
+    audit trail and as tags on the MLflow model version.
+    """
     import shutil
+
+    from src.governance import build_decision
+
+    req = body or OperatorDecision()
+    if len(req.operator.strip()) < 2 or len(req.reason.strip()) < 3:
+        raise HTTPException(
+            status_code=422,
+            detail="Promotion needs the operator's name and a reason (kept in the audit trail).",
+        )
+    decision = build_decision("approve", operator=req.operator, reason=req.reason,
+                              previous_version=_model_version)
 
     with _shadow_lock:
         if _shadow_model is None or not _shadow_path:
@@ -1862,7 +1897,8 @@ def shadow_promote():
 
     shadow_uri = _shadow_artifact_uri
     clear_shadow_model()
-    approval = _finalize_operator_approval(str(dest), shadow_uri)
+    decision["model_version"] = ver
+    approval = _finalize_operator_approval(str(dest), shadow_uri, decision)
     _sync_drift_and_retrain_metrics()
     request_grafana_push()
     return {
@@ -1871,6 +1907,7 @@ def shadow_promote():
         "reload_result": reload_res,
         "mlflow_promotion": mlflow_promotion,
         "approval": approval,
+        "decision_id": decision["id"],
     }
 
 
@@ -1879,12 +1916,17 @@ def _retrain_paths() -> tuple[Path, Path]:
     return drift_dir, drift_dir / "latest_status.json"
 
 
-def _finalize_operator_approval(served_path: str, artifact_uri: Optional[str]) -> dict[str, Any]:
+def _finalize_operator_approval(
+    served_path: str, artifact_uri: Optional[str], decision: Optional[dict[str, Any]] = None
+) -> dict[str, Any]:
     """If a staged retrain awaits approval, record it as the durable champion."""
+    from src.governance import record_decision
     from src.retrain import approve_pending_candidate
 
     drift_dir, status_path = _retrain_paths()
     if _get_latest_retrain_status(drift_dir).get("status") != "awaiting_approval":
+        if decision is not None:  # manual shadow deploy: still audit the human decision
+            record_decision(decision)
         return {"finalized": False, "reason": "no_pending_candidate"}
     uri = artifact_uri
     if not uri and is_azure_blob_configured():
@@ -1897,7 +1939,8 @@ def _finalize_operator_approval(served_path: str, artifact_uri: Optional[str]) -
             print(f"[WARN] Approved model upload skipped: {exc}", file=sys.stderr)
     try:
         doc = approve_pending_candidate(
-            output_dir=drift_dir, status_path=status_path, served_path=served_path, artifact_uri=uri
+            output_dir=drift_dir, status_path=status_path, served_path=served_path,
+            artifact_uri=uri, decision=decision,
         )
     except Exception as exc:
         return {"finalized": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -1908,15 +1951,51 @@ def _finalize_operator_approval(served_path: str, artifact_uri: Optional[str]) -
     return {"finalized": True, "active_model_version": doc.get("active_model_version")}
 
 
+@app.delete("/students/{student_id}", tags=["Governance"],
+            dependencies=[Depends(require_admin_api_key)])
+def erase_student(student_id: str):
+    """Right to erasure: delete a student's profile and unlink their attempts (kept anonymous)."""
+    from src.storage import get_storage
+
+    sid = student_id.strip()
+    if not sid or len(sid) > 128:
+        raise HTTPException(status_code=400, detail="Invalid student id.")
+    try:
+        result = get_storage().erase_student(sid)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Erasure failed: {exc}")
+    if not result.get("student_deleted") and not result.get("attempts_unlinked"):
+        raise HTTPException(status_code=404, detail="No data held for that student id.")
+    print(f"[Governance] Erased student profile ({result})", file=sys.stderr)
+    return {"student_id": sid, **result}
+
+
+@app.get("/model/decisions", tags=["Model"], dependencies=[Depends(require_admin_api_key)])
+def model_decisions(limit: int = 20):
+    """Governance audit trail: human approve / reject / rollback decisions, newest first."""
+    from src.governance import list_decisions
+
+    try:
+        return {"decisions": list_decisions(limit=max(1, min(int(limit), 200)))}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Decision log unavailable: {exc}")
+
+
 @app.post("/model/shadow/clear", tags=["Model"], dependencies=[Depends(require_admin_api_key)])
-def shadow_clear():
+def shadow_clear(body: Optional[OperatorDecision] = None):
     """Disable Shadow Challenger Mode (rejects a staged candidate) without altering the Champion."""
+    from src.governance import build_decision
     from src.retrain import reject_pending_candidate
 
+    req = body or OperatorDecision()
     out = clear_shadow_model()
     _, status_path = _retrain_paths()
     try:
-        rejected = reject_pending_candidate(status_path=status_path)
+        decision = build_decision("reject", operator=req.operator, reason=req.reason,
+                                  previous_version=_model_version)
+        rejected = reject_pending_candidate(status_path=status_path, decision=decision)
+        if rejected.get("status") == "rejected":
+            out["decision_id"] = decision["id"]
         out["rejected"] = rejected.get("status") == "rejected"
     except Exception as exc:
         out["rejected"] = False
@@ -2590,6 +2669,12 @@ def reset_telemetry_endpoint(
                 fpath.unlink()
                 removed_local.append(fname)
         out["cleared_local_models"] = removed_local
+        try:  # the governance audit trail is demo data too; Reset Window keeps it
+            from src.storage import get_storage
+
+            out["cleared_decisions"] = get_storage().clear_decisions()
+        except Exception as exc:
+            out["cleared_decisions_error"] = str(exc)
         try:
             out["cleared_blob_models"] = ModelArtifactStore().delete_non_baseline_models()
         except Exception as exc:

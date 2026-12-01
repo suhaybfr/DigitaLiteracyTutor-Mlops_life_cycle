@@ -401,3 +401,18 @@ def test_student_model_badge_comes_from_backend_not_a_constant(tutor_client, cli
     monkeypatch.setattr(main, "_model_version", "random_forest_retrained_v42")
     health = client.get("/health")
     assert health.json()["model_version"] == "random_forest_retrained_v42"
+
+
+def test_personal_details_are_scrubbed_before_gemini(tutor_client, fake_llm):
+    res = tutor_client.post("/tutor/ask", json={
+        "question": "my email is riya.k@gmail.com and phone +91 98450 12345, is this phishing?",
+        "history": [{"question": "reach me on riya.k@gmail.com", "answer": "ok"}],
+    })
+    assert res.status_code == 200, res.text
+    sent = " ".join(m.content for m in fake_llm.calls[-1])
+    assert "riya.k@gmail.com" not in sent and "98450" not in sent
+    assert "[email removed]" in sent
+
+
+def test_student_app_shows_gemini_data_notice(tutor_client):
+    assert "sent to Google Gemini" in tutor_client.get("/tutor/").text

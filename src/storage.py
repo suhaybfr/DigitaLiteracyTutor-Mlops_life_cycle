@@ -312,6 +312,39 @@ class LocalStorageBackend:
         except Exception:
             return {}
 
+    # -- Governance: human model decisions (audit trail) ----------------------
+
+    def _decision_log_path(self) -> Path:
+        # .jsonl on purpose: "Reset Window" clears .json/.html/.csv, not the audit trail
+        return self.drift_dir / "decision_log.jsonl"
+
+    def append_decision(self, decision: dict[str, Any]) -> dict[str, Any]:
+        path = self._decision_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(decision, default=str) + "\n")
+        return decision
+
+    def list_decisions(self, limit: int = 20) -> list[dict[str, Any]]:
+        path = self._decision_log_path()
+        if not path.exists():
+            return []
+        rows = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except Exception:
+                continue
+        return list(reversed(rows))[: max(1, int(limit))]
+
+    def clear_decisions(self) -> int:
+        path = self._decision_log_path()
+        n = len(self.list_decisions(limit=10**6))
+        if path.exists():
+            path.unlink()
+        return n
+
     # -- Online Feature Store (students & assessment_items) -----------------
 
     def _read_fs_doc(self) -> dict[str, Any]:
@@ -330,6 +363,15 @@ class LocalStorageBackend:
         path = self.feature_store_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(doc, indent=2, default=str) + "\n", encoding="utf-8")
+
+    def erase_student(self, student_id: str) -> dict[str, Any]:
+        """Right to erasure: delete the student's profile (local CSV rows carry no student_id)."""
+        with self._lock:
+            doc = self._read_fs_doc()
+            removed = doc.get("students", {}).pop(str(student_id), None) is not None
+            if removed:
+                self._write_fs_doc(doc)
+        return {"student_deleted": removed, "attempts_unlinked": 0}
 
     def get_or_create_student(
         self, student_id: str, display_name: Optional[str] = None
@@ -922,7 +964,75 @@ class PostgresStorageBackend:
         val = row[0]
         return val if isinstance(val, dict) else json.loads(val)
 
+    # -- Governance: human model decisions (audit trail) ----------------------
+
+    def append_decision(self, decision: dict[str, Any]) -> dict[str, Any]:
+        self.ensure_schema()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO model_decisions
+                        (decision_id, action, model_version, operator, reason, payload)
+                    VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                    ON CONFLICT (decision_id) DO NOTHING
+                    """,
+                    (
+                        str(decision.get("id")),
+                        str(decision.get("action")),
+                        decision.get("model_version"),
+                        decision.get("operator"),
+                        decision.get("reason"),
+                        json.dumps(decision, default=str),
+                    ),
+                )
+            conn.commit()
+        return decision
+
+    def list_decisions(self, limit: int = 20) -> list[dict[str, Any]]:
+        self.ensure_schema()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT payload FROM model_decisions ORDER BY id DESC LIMIT %s",
+                    (max(1, int(limit)),),
+                )
+                rows = cur.fetchall()
+        return [r[0] if isinstance(r[0], dict) else json.loads(r[0]) for r in rows]
+
+    def clear_decisions(self) -> int:
+        self.ensure_schema()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM model_decisions")
+                n = int(cur.fetchone()[0])
+                cur.execute("TRUNCATE TABLE model_decisions RESTART IDENTITY")
+            conn.commit()
+        return n
+
     # -- Online Feature Store (students & assessment_items) -----------------
+
+    def erase_student(self, student_id: str) -> dict[str, Any]:
+        """Right to erasure: delete the profile; attempts stay but lose the link.
+
+        Attempts are kept anonymously because drift monitoring needs them and the live window
+        is defined by row position (deleting rows would shift it).
+        """
+        self.ensure_schema()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) FROM interaction_events WHERE student_id = %s", (student_id,)
+                )
+                linked = int(cur.fetchone()[0])
+                cur.execute(
+                    "UPDATE interaction_events SET student_id = NULL WHERE student_id = %s",
+                    (student_id,),
+                )
+                cur.execute("DELETE FROM students WHERE student_id = %s", (student_id,))
+                deleted = cur.rowcount > 0
+            conn.commit()
+        return {"student_deleted": deleted, "attempts_unlinked": linked}
 
     def get_or_create_student(
         self, student_id: str, display_name: Optional[str] = None

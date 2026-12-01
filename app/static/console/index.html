@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MLOps Console · Digital Literacy Assistant</title>
-  <link rel="stylesheet" href="/console/assets/console.css?v=5">
+  <link rel="stylesheet" href="/console/assets/console.css?v=6">
   <script defer src="/console/assets/charts.js?v=4"></script>
-  <script defer src="/console/assets/console.js?v=9"></script>
+  <script defer src="/console/assets/console.js?v=10"></script>
 </head>
 <body>
   <header class="topbar">
@@ -276,6 +276,12 @@
           </div>
           <p class="status-line" id="undo-status" aria-live="polite"></p>
         </div>
+        <div class="card" id="decisions-card">
+          <h2>Decision log</h2>
+          <p class="muted">Every promote, reject and rollback: who, when, why, and the numbers it was based on. Kept in Supabase and tagged in MLflow.</p>
+          <table class="table"><thead><tr><th>When</th><th>Decision</th><th>Model</th><th>By</th><th>Reason</th><th>Evidence</th></tr></thead>
+            <tbody id="decisions-rows"><tr><td colspan="6" class="empty">No decisions yet.</td></tr></tbody></table>
+        </div>
       </section>
 
       <!-- ============================== LATENCY ============================== -->
@@ -322,6 +328,12 @@
     <form method="dialog">
       <h2 id="confirm-title">Are you sure?</h2>
       <p class="muted" id="confirm-text"></p>
+      <div id="confirm-who" class="who-fields" hidden>
+        <label>Your name<input id="confirm-operator" maxlength="80" autocomplete="name" placeholder="e.g. Suhayb"></label>
+        <label>Reason<textarea id="confirm-reason" maxlength="500" rows="2" placeholder="e.g. candidate catches more struggling students on the new cohort"></textarea></label>
+        <p class="muted small">Recorded in the decision log (Supabase) and on the MLflow model version.</p>
+        <p class="who-error" id="confirm-error" hidden></p>
+      </div>
       <div class="actions end">
         <button type="button" class="btn btn-outline" id="confirm-no">Cancel</button>
         <button type="submit" class="btn btn-solid" id="confirm-yes">Confirm</button>

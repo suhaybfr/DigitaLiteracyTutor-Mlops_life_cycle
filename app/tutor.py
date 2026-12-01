@@ -386,6 +386,19 @@ def _render_student_profile(ctx: Dict[str, Any]) -> str:
     return "\n".join(lines) if lines else "- (none provided)"
 
 
+def _scrub_request(body: "TutorAskRequest") -> "TutorAskRequest":
+    """Governance: mask emails / phone numbers / long digit runs before text leaves for Gemini."""
+    from src.governance import scrub_pii
+
+    return body.model_copy(update={
+        "question": scrub_pii(body.question),
+        "history": [
+            t.model_copy(update={"question": scrub_pii(t.question), "answer": scrub_pii(t.answer)})
+            for t in body.history
+        ],
+    })
+
+
 def _current_question(ctx: Optional[Dict[str, Any]]) -> str:
     """The quiz question on screen (prompt text only; answers are never sent to the tutor)."""
     raw = (ctx or {}).get("current_question")
@@ -1090,6 +1103,7 @@ def ask_tutor(body: TutorAskRequest) -> TutorAskResponse:
     """Retrieve grounding chunks from ChromaDB and generate Socratic guidance with Gemini."""
     start = time.perf_counter()
     source_type = "pdf" if body.document_id else "curriculum"
+    body = _scrub_request(body)
 
     try:
         api_key = _require_api_key()

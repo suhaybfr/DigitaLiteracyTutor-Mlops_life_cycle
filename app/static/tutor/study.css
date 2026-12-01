@@ -1535,3 +1535,6 @@ blockquote {
   0%, 100% { opacity: 0.55; }
   50% { opacity: 1; }
 }
+
+/* data-sharing notice under the tutor input */
+.privacy-note { color: var(--ink-secondary); font-size: 12px; margin-top: 4px; }

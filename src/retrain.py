@@ -947,8 +947,13 @@ def approve_pending_candidate(
     served_path: str,
     artifact_uri: Optional[str] = None,
     register: bool = True,
+    decision: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Operator approved the staged candidate: registry, reference, watermark, status."""
+    """Operator approved the staged candidate: registry, reference, watermark, status.
+
+    ``decision`` (from ``src.governance.build_decision``) is completed with the final
+    version and evidence, written to the audit trail and tagged on the registry version.
+    """
     output_dir = Path(output_dir)
     status_file = Path(status_path)
     prev = _load_previous_status(status_file)
@@ -977,6 +982,21 @@ def approve_pending_candidate(
             reg_result = {"error": f"{type(exc).__name__}: {exc}", "promoted": False}
             print(f"[Retrain] WARNING: registry promotion failed ({exc}); @champion is stale")
     registry_in_sync = bool((reg_result or {}).get("promoted")) if reg_result else None
+    if decision is not None:
+        from src.governance import evidence_from_comparison, record_decision, tag_registry_version
+
+        decision.update(
+            model_version=version,
+            previous_version=prev.get("active_model_version", "random_forest_baseline_v2"),
+            evidence=evidence_from_comparison(prev.get("comparison")),
+            registry_version=(reg_result or {}).get("version"),
+            candidate_run_id=pending.get("run_id"),
+        )
+        if (reg_result or {}).get("version") and pending.get("tracking_uri"):
+            decision["registry_tagged"] = tag_registry_version(
+                pending["tracking_uri"], REGISTRY_MODEL_NAME, reg_result["version"], decision
+            )
+        record_decision(decision)
 
     all_live = load_live_interactions(labeled_only=False)
     total_live = int(len(all_live))
@@ -1020,6 +1040,7 @@ def approve_pending_candidate(
         "reference_rows": int(len(new_ref)),
         "reference_breakdown": None,
         "reference_uri": persist_reference_csv(output_dir / "active_reference.csv"),
+        "decision": decision,
     }
     _write_status(status_file, payload)
     _page_on_retrain_outcome(
@@ -1041,13 +1062,32 @@ def approve_pending_candidate(
 
 
 def reject_pending_candidate(
-    *, status_path: str | Path = DEFAULT_STATUS_PATH, reason: str = "rejected_by_operator"
+    *,
+    status_path: str | Path = DEFAULT_STATUS_PATH,
+    reason: str = "rejected_by_operator",
+    decision: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Operator rejected the staged candidate: nothing else changes."""
+    """Operator rejected the staged candidate: nothing else changes (decision is audited)."""
     status_file = Path(status_path)
     prev = _load_previous_status(status_file)
     if prev.get("status") != "awaiting_approval":
         return prev
+    pending = prev.get("pending_approval") or {}
+    if decision is not None:
+        from src.governance import evidence_from_comparison, record_decision, tag_candidate_run
+
+        decision.update(
+            model_version=pending.get("candidate_version"),
+            previous_version=prev.get("active_model_version", "random_forest_baseline_v2"),
+            evidence=evidence_from_comparison(prev.get("comparison")),
+            candidate_run_id=pending.get("run_id"),
+        )
+        if pending.get("run_id") and pending.get("tracking_uri"):
+            decision["run_tagged"] = tag_candidate_run(
+                pending["tracking_uri"], pending["run_id"], decision
+            )
+        record_decision(decision)
+        reason = decision.get("reason") or reason
     payload = {
         **prev,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1055,6 +1095,7 @@ def reject_pending_candidate(
         "promoted": False,
         "rejection_reason": reason,
         "pending_approval": None,
+        "decision": decision,
     }
     _write_status(status_file, payload)
     return payload

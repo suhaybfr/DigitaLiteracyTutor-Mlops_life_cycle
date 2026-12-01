@@ -262,3 +262,11 @@ dialog input { padding: 9px 11px; border: 1px solid var(--border-strong); border
   .content { padding: 18px 16px 100px; }
   .lifecycle, .progress { grid-template-columns: 1fr 1fr; }
 }
+
+/* governance: who + why on promote / reject / rollback */
+.who-fields { display: flex; flex-direction: column; gap: 10px; }
+.who-fields label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; }
+.who-fields textarea { padding: 9px 11px; border: 1px solid var(--border-strong); border-radius: 7px; font: inherit; resize: vertical; }
+.who-fields .small { font-size: 12px; margin: 0; }
+.who-error { color: #b42318; font-size: 13px; margin: 0; }
+.decision-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border-strong); }

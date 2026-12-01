@@ -87,14 +87,35 @@ el("operator-badge").onclick = async () => {
   }
 };
 
-function confirmAction(title, text, yesLabel) {
+// With opts.who the dialog also asks for the operator's name and a reason (governance audit
+// trail) and resolves to { operator, reason } instead of true.
+function confirmAction(title, text, yesLabel, opts = {}) {
   return new Promise(resolve => {
     const dlg = el("confirm-dialog");
     el("confirm-title").textContent = title;
     el("confirm-text").textContent = text;
     el("confirm-yes").textContent = yesLabel || "Confirm";
+    el("confirm-who").hidden = !opts.who;
+    el("confirm-error").hidden = true;
+    if (opts.who) {
+      el("confirm-operator").value = localStorage.getItem("mlops_operator") || "";
+      el("confirm-reason").value = "";
+    }
     el("confirm-no").onclick = () => { dlg.close(); resolve(false); };
-    dlg.querySelector("form").onsubmit = e => { e.preventDefault(); dlg.close(); resolve(true); };
+    dlg.querySelector("form").onsubmit = e => {
+      e.preventDefault();
+      if (!opts.who) { dlg.close(); resolve(true); return; }
+      const operator = el("confirm-operator").value.trim();
+      const reason = el("confirm-reason").value.trim();
+      if (operator.length < 2 || reason.length < 3) {
+        el("confirm-error").textContent = "Enter your name and a short reason: both go into the decision log.";
+        el("confirm-error").hidden = false;
+        return;
+      }
+      localStorage.setItem("mlops_operator", operator);
+      dlg.close();
+      resolve({ operator, reason });
+    };
     dlg.showModal();
   });
 }
@@ -501,7 +522,64 @@ function setProgress(active, failedAt) {
   }
 }
 
+const DECISION_LABEL = { approve: "Promoted", reject: "Rejected", rollback: "Rolled back" };
+
+function fmtPair(p) {
+  if (!p || p[0] == null || p[1] == null) return null;
+  return Math.round(p[0] * 100) + "% → " + Math.round(p[1] * 100) + "%";
+}
+
+async function loadDecisions() {
+  const body = el("decisions-rows");
+  try {
+    const { decisions } = await api("/model/decisions?limit=20");
+    body.replaceChildren();
+    if (!decisions.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6; td.className = "empty"; td.textContent = "No decisions yet.";
+      tr.appendChild(td); body.appendChild(tr);
+      return;
+    }
+    for (const d of decisions) {
+      const ev = d.evidence || {};
+      const nw = ev.new_students || {};
+      const parts = [];
+      if (fmtPair(nw.f1)) parts.push("new students F1 " + fmtPair(nw.f1));
+      if (fmtPair(nw.struggling_recall)) parts.push("struggling recall " + fmtPair(nw.struggling_recall));
+      if (ev.recommendation) parts.push("recommended: " + ev.recommendation);
+      const cells = [
+        new Date(d.at).toLocaleString(),
+        DECISION_LABEL[d.action] || d.action,
+        (d.model_version || "") + (d.previous_version ? " (was " + d.previous_version + ")" : ""),
+        d.operator,
+        d.reason,
+        parts.join(" · ") || "—",
+      ];
+      const tr = document.createElement("tr");
+      cells.forEach((txt, i) => {
+        const td = document.createElement("td");
+        if (i === 1) {
+          const pill = document.createElement("span");
+          pill.className = "decision-pill"; pill.textContent = txt; td.appendChild(pill);
+        } else {
+          td.textContent = txt;                       // textContent: names/reasons are user input
+        }
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    }
+  } catch (err) {
+    body.replaceChildren();
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6; td.className = "empty"; td.textContent = "Decision log unavailable: " + err.message;
+    tr.appendChild(td); body.appendChild(tr);
+  }
+}
+
 LOADERS.retrain = async () => {
+  loadDecisions();
   try {
     const [health, cand] = await Promise.all([loadHealth(), api("/models/candidate")]);
     el("rt-champion").textContent = health.model_version;
@@ -619,11 +697,11 @@ el("retrain-btn").onclick = () => withBusy(el("retrain-btn"), async () => {
 el("promote-btn").onclick = async () => {
   const ok = await confirmAction("Promote the candidate to production?",
     "It will serve 100% of predictions immediately (zero downtime), be registered as @champion on DagsHub, and the drift reference will adapt to the new cohort. You can roll back to v2 at any time.",
-    "Promote");
+    "Promote", { who: true });
   if (!ok) return;
   await withBusy([el("promote-btn"), el("reject-btn")], async () => {
     try {
-      const r = await api("/model/shadow/promote", { method: "POST" });
+      const r = await api("/model/shadow/promote", { method: "POST", json: ok });
       el("rt-status").textContent = "Promoted: " + (r.approval?.active_model_version || r.reload_result?.active_version || "candidate") + " is now serving.";
       el("rt-progress").hidden = true;
       await LOADERS.retrain();
@@ -634,11 +712,11 @@ el("promote-btn").onclick = async () => {
 };
 
 el("reject-btn").onclick = async () => {
-  const ok = await confirmAction("Reject the candidate?", "It is discarded and nothing else changes. The current model keeps serving.", "Reject");
+  const ok = await confirmAction("Reject the candidate?", "It is discarded and nothing else changes. The current model keeps serving.", "Reject", { who: true });
   if (!ok) return;
   await withBusy([el("promote-btn"), el("reject-btn")], async () => {
     try {
-      await api("/model/shadow/clear", { method: "POST" });
+      await api("/model/shadow/clear", { method: "POST", json: ok });
       el("rt-status").textContent = "Candidate rejected. Nothing else changed.";
       el("rt-progress").hidden = true;
       await LOADERS.retrain();
@@ -648,9 +726,16 @@ el("reject-btn").onclick = async () => {
   });
 };
 
-el("rollback-btn").onclick = () => withBusy(el("rollback-btn"), async () => {
+el("rollback-btn").onclick = async () => {
+  const who = await confirmAction("Roll back to the baseline (v2)?",
+    "The DVC baseline serves again immediately and @champion moves back to it in MLflow.", "Roll back", { who: true });
+  if (!who) return;
+  await rollbackNow(who);
+};
+
+const rollbackNow = who => withBusy(el("rollback-btn"), async () => {
   try {
-    const r = await api("/model/reload", { method: "POST", json: { model_path: "models/baseline_model.pkl" } });
+    const r = await api("/model/reload", { method: "POST", json: { model_path: "models/baseline_model.pkl", ...who } });
     el("undo-status").textContent = "Rolled back: " + r.active_version + " is serving again.";
     await LOADERS.retrain();
   } catch (err) {

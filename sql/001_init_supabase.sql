@@ -107,6 +107,22 @@ CREATE TABLE IF NOT EXISTS retrain_runs (
 CREATE INDEX IF NOT EXISTS idx_retrain_runs_created_at
     ON retrain_runs (created_at DESC);
 
+-- Governance audit trail: every human model decision (approve / reject / rollback) with who,
+-- why and the evidence it was based on. Survives "Reset Window"; cleared by Full Demo Reset.
+CREATE TABLE IF NOT EXISTS model_decisions (
+    id            BIGSERIAL PRIMARY KEY,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    decision_id   TEXT UNIQUE NOT NULL,
+    action        TEXT NOT NULL,
+    model_version TEXT,
+    operator      TEXT,
+    reason        TEXT,
+    payload       JSONB NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_decisions_created_at
+    ON model_decisions (created_at DESC);
+
 CREATE TABLE IF NOT EXISTS rag_documents (
     document_id   TEXT PRIMARY KEY,
     collection    TEXT NOT NULL,
