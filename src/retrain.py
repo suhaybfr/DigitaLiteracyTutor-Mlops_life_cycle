@@ -16,6 +16,7 @@ overwritten; promoted retrained models are written to
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -197,6 +198,48 @@ def _trigger_api_reload(
     return resp.json()
 
 
+def _frame_sha256(df: pd.DataFrame) -> str:
+    """Content fingerprint of a frame: same rows and values give the same hash."""
+    if df is None or len(df) == 0:
+        return hashlib.sha256(b"").hexdigest()
+    row_hashes = pd.util.hash_pandas_object(df.reset_index(drop=True), index=False)
+    return hashlib.sha256(row_hashes.values.tobytes()).hexdigest()
+
+
+def _log_data_snapshot(
+    run_name: str,
+    window_df: Optional[pd.DataFrame],
+    lineage: dict[str, Any],
+) -> None:
+    """Version this retrain's data inside its MLflow run (lineage, window CSV, dataset input).
+
+    The base training set is already versioned by DVC; what is new in each retrain is the
+    live window. That window is logged in full (it is small), together with content hashes
+    of the reference and of the combined training frame, so every candidate model has its
+    own dataset version on DagsHub. Must never fail the retrain.
+    """
+    try:
+        mlflow.log_dict(lineage, "data_snapshot/lineage.json")
+        mlflow.set_tags(
+            {
+                "data.window_sha256": lineage.get("window_sha256", ""),
+                "data.combined_train_sha256": lineage.get("combined_train_sha256", ""),
+                "data.reference_sha256": lineage.get("reference_sha256", ""),
+            }
+        )
+        if window_df is not None and len(window_df) > 0:
+            mlflow.log_table(window_df, "data_snapshot/live_window.json")
+            try:
+                ds = mlflow.data.from_pandas(
+                    window_df, name=f"{run_name}_live_window", targets=TARGET_COL
+                )
+                mlflow.log_input(ds, context="training")
+            except Exception as exc:  # older / skinny mlflow without mlflow.data
+                print(f"[Retrain] Notice: dataset input not logged ({exc})")
+    except Exception as exc:
+        print(f"[Retrain] Notice: data snapshot not logged ({exc})")
+
+
 def _train_and_validate_candidate(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
@@ -207,6 +250,8 @@ def _train_and_validate_candidate(
     n_estimators: int = 120,
     max_depth: int = 12,
     random_state: int = 42,
+    data_window: Optional[pd.DataFrame] = None,
+    data_lineage: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Train candidate RF + reference LogReg, evaluate on test_df, and run 42-check gate."""
     X_train, y_train = select_xy(train_df)
@@ -316,6 +361,8 @@ def _train_and_validate_candidate(
                     }
                 )
                 log_model_and_pkl(rf_candidate, challenger_path, X_example=X_test)
+                if data_lineage is not None:
+                    _log_data_snapshot(run_name, data_window, data_lineage)
         except Exception as exc:
             print(f"[Retrain] Notice: MLflow run logging skipped ({exc})")
 
@@ -327,6 +374,7 @@ def _train_and_validate_candidate(
         "run_id": run_id,
         "run_name": run_name,
         "metrics_path": str(metrics_out_path),
+        "data_lineage": data_lineage,
     }
 
 
@@ -520,6 +568,30 @@ def retrain_cycle(
         combined_train = pd.concat([ref_train_df[train_cols], weighted_live], ignore_index=True)
     else:
         combined_train = ref_train_df[train_cols].copy()
+        repeats = 0
+
+    # 5b. Data snapshot for this retrain: the live window it learned from (+ the unseen
+    # holdout), and content hashes of the DVC reference and the final training frame.
+    window_parts = []
+    if len(train_live) > 0 and all(c in train_live.columns for c in train_cols):
+        window_parts.append(train_live[train_cols].assign(split="train"))
+    if len(live_holdout) > 0 and all(c in live_holdout.columns for c in train_cols):
+        window_parts.append(live_holdout[train_cols].assign(split="holdout"))
+    data_window = pd.concat(window_parts, ignore_index=True) if window_parts else pd.DataFrame()
+    data_lineage = {
+        "source": "live" if from_live else ("csv" if cur_path else "synthetic_eval"),
+        "window_start_row": int(window_start) if from_live else None,
+        "window_end_row": int(total_live_rows) if from_live else None,
+        "live_train_rows": int(len(train_live)),
+        "live_holdout_rows": int(len(live_holdout)),
+        "live_repeats": int(min(repeats, 40)) if len(train_live) > 0 else 0,
+        "reference_rows": int(len(ref_train_df)),
+        "combined_train_rows": int(len(combined_train)),
+        "window_sha256": _frame_sha256(data_window),
+        "reference_sha256": _frame_sha256(ref_train_df[train_cols]),
+        "combined_train_sha256": _frame_sha256(combined_train),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
 
     # 6. Setup MLflow with graceful fallback when mlflow-skinny lacks sqlalchemy
     active_uri: Optional[str] = tracking_uri
@@ -545,6 +617,8 @@ def retrain_cycle(
         n_estimators=max(int(rf_cfg.get("n_estimators", 100)), 120),
         max_depth=max(int(rf_cfg.get("max_depth", 10)), 12),
         random_state=int(params.get("random_state", 42)),
+        data_window=data_window,
+        data_lineage=data_lineage,
     )
 
     gate = candidate_res["gate"]
@@ -606,6 +680,7 @@ def retrain_cycle(
                 "tracking_uri": active_uri,
                 "recommended": bool(beats_or_adapts),
                 "staged_at": datetime.now(timezone.utc).isoformat(),
+                "data_lineage": data_lineage,
             }
         if not require_approval and register and candidate_res["run_id"] and active_uri:
             try:
